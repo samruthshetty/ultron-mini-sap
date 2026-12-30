@@ -13,8 +13,8 @@ Zero dependencies. One deployment = one business. Data = one JSON file.
 node server.mjs          # http://localhost:3000
 ```
 
-Sample business loads first. Default PINs — **change them in Setup before sharing**:
-Owner `1234`, Staff `1111` (Arjun) / `2222` (Priya). Staff see entry only,
+Sample business loads first. Default PINs — **change them in Day-Close → Staff & PINs before sharing**:
+Owner `1234`, Staff `1111` (Arjun Mehta) / `2222` (Priya Nair). Staff see entry only,
 never profit, cost, Autopsy or import.
 
 ## Put it live (pick one)
@@ -36,12 +36,12 @@ Put nginx/Caddy in front for HTTPS + your domain. Run under pm2/systemd so it re
 ## Per client
 
 Deploy one copy per business (own link, own data file, own PINs), or reset a copy:
-Setup → *Start real business* clears sample entries, then edit items in Inventory.
+Dashboard → *Set up my business (5 min)* replaces the sample with your items/PINs.
 Offer: free 7 days → ₹3,999 setup → optional ₹999/month.
 
 ## Backups
 
-Owner: Day Close → *Download backup JSON*. Restore in Setup.
+Owner: Day-Close → *One-tap backup* / *Restore backup*.
 Also back up the `DATA_FILE` itself on the host.
 
 ## Honest limits
@@ -59,3 +59,7 @@ Also back up the `DATA_FILE` itself on the host.
 npm test   # boots server on a temp data file, checks login, roles, multi-item
            # bill + stock, dedupe, import dedupe, Autopsy reconciliation
 ```
+
+UI/theme/sample ported from the Muse Trial Dashboard Pro version (bottom tab bar,
+compact 14px light theme, tutorial sample, Revenue Autopsy, onboarding), keeping
+outlet/channel selectors, Excel/CSV/paste import and backup/restore.

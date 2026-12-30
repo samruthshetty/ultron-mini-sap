@@ -18,36 +18,69 @@ const addDays = (dateStr, n) => { const d = new Date(dateStr + 'T12:00:00Z'); d.
 const money = (n) => Math.round(Number(n) || 0);
 
 // ---------- seed sample business ----------
+// Ported from the Muse Trial Dashboard Pro tutorial sample: same 10 items
+// (units/categories/prices/costs/stock/reorder), same deterministic 14-day
+// entry generator, channels, outlets and staff names.
+const SAMPLE_ITEMS = [
+  { name: 'Butter Chicken', category: 'Main Course', price: 340, cost: 170, stock: 18, reorder: 10, unit: 'plate', baseQty: 18 },
+  { name: 'Hyderabadi Biryani', category: 'Main Course', price: 280, cost: 130, stock: 24, reorder: 12, unit: 'plate', baseQty: 22 },
+  { name: 'Paneer Tikka', category: 'Starter', price: 260, cost: 120, stock: 6, reorder: 10, unit: 'plate', baseQty: 12 },
+  { name: 'Masala Dosa', category: 'Breakfast', price: 140, cost: 55, stock: 40, reorder: 15, unit: 'plate', baseQty: 35 },
+  { name: 'Garlic Naan', category: 'Bread', price: 60, cost: 22, stock: 55, reorder: 20, unit: 'pc', baseQty: 40 },
+  { name: 'Cold Coffee', category: 'Beverage', price: 180, cost: 70, stock: 9, reorder: 12, unit: 'glass', baseQty: 14 },
+  { name: 'Filter Coffee', category: 'Beverage', price: 60, cost: 25, stock: 80, reorder: 25, unit: 'cup', baseQty: 30 },
+  { name: 'Gulab Jamun (2 pc)', category: 'Dessert', price: 90, cost: 40, stock: 14, reorder: 8, unit: 'plate', baseQty: 10 },
+  { name: 'Mint Cooler', category: 'Beverage', price: 120, cost: 45, stock: 3, reorder: 10, unit: 'glass', baseQty: 3 },
+  { name: 'Seasonal Soup', category: 'Starter', price: 160, cost: 75, stock: 20, reorder: 5, unit: 'bowl', baseQty: 0 },
+];
 function seed() {
-  const items = [
-    ['Butter Chicken', 'Main', 340, 170, 16, 8], ['Garlic Naan', 'Bread', 60, 22, 55, 20],
-    ['Paneer Tikka', 'Starter', 260, 120, 22, 10], ['Masala Dosa', 'Main', 150, 60, 40, 15],
-    ['Filter Coffee', 'Drink', 50, 18, 80, 30], ['Biryani', 'Main', 280, 135, 18, 10],
-    ['Cold Drink', 'Drink', 60, 30, 6, 24], ['Gulab Jamun', 'Dessert', 90, 35, 30, 12],
-  ].map(([name, category, price, cost, stock, reorder]) => ({ id: id(), name, category, price, cost, stock, reorder }));
+  const items = SAMPLE_ITEMS.map(({ baseQty, ...i }) => ({ id: id(), ...i }));
   const byName = Object.fromEntries(items.map(i => [i.name, i]));
   const entries = [];
-  const sale = (date, name, qty, payment = 'UPI', outlet = 'Main', channel = 'Dine-in', staff = 'Arjun') => {
-    const it = byName[name];
-    entries.push({ id: id(), clientId: id(), billId: id(), date, ts: Date.now(), type: 'sale', itemId: it.id, itemName: name, category: it.category, qty, amount: it.price * qty, costAmount: it.cost * qty, payment, outlet, channel, staff, note: '' });
-  };
+  let rng = 987654321;
+  const rand = () => { rng = (rng * 1103515245 + 12345) % 2147483648; return rng / 2147483648; };
+  const dayFactors = [0.9, 1.02, 0.86, 0.95, 1.12, 1.05, 0.98, 0.84, 0.92, 1.16, 1.04, 0.96, 1.1, 1.0];
+  const payments = ['UPI', 'UPI', 'Cash', 'UPI', 'Card', 'Cash'];
+  const channels = ['Dine-in', 'Dine-in', 'Takeaway', 'Zomato', 'Swiggy'];
+  const staffNames = ['Arjun Mehta', 'Priya Nair'];
   const t = todayStr();
-  // last week same weekday (stronger), yesterday, today (leak: Butter Chicken + delivery down)
-  const plan = [
-    [addDays(t, -7), [['Butter Chicken', 14], ['Garlic Naan', 22], ['Biryani', 12], ['Filter Coffee', 20], ['Paneer Tikka', 8]]],
-    [addDays(t, -6), [['Butter Chicken', 10], ['Garlic Naan', 18], ['Masala Dosa', 16], ['Filter Coffee', 24]]],
-    [addDays(t, -5), [['Butter Chicken', 11], ['Biryani', 10], ['Garlic Naan', 20], ['Cold Drink', 14]]],
-    [addDays(t, -4), [['Paneer Tikka', 9], ['Butter Chicken', 9], ['Garlic Naan', 16], ['Gulab Jamun', 10]]],
-    [addDays(t, -3), [['Butter Chicken', 12], ['Masala Dosa', 14], ['Filter Coffee', 22], ['Garlic Naan', 19]]],
-    [addDays(t, -2), [['Biryani', 13], ['Butter Chicken', 10], ['Garlic Naan', 21], ['Cold Drink', 12]]],
-    [addDays(t, -1), [['Butter Chicken', 12], ['Garlic Naan', 20], ['Biryani', 11], ['Filter Coffee', 18], ['Paneer Tikka', 7]]],
-    [t, [['Butter Chicken', 7], ['Garlic Naan', 18], ['Biryani', 10], ['Filter Coffee', 19], ['Paneer Tikka', 6], ['Gulab Jamun', 8]]],
-  ];
-  for (const [date, lines] of plan) lines.forEach(([n, q], i) => sale(date, n, q, i % 3 ? 'UPI' : 'Cash', 'Main', i % 4 ? 'Dine-in' : 'Delivery', i % 2 ? 'Priya' : 'Arjun'));
-  entries.push({ id: id(), clientId: id(), billId: id(), date: t, ts: Date.now(), type: 'expense', itemName: 'Vegetables', category: 'Expense', qty: 1, amount: 2400, costAmount: 0, payment: 'Cash', outlet: 'Main', channel: '', staff: 'owner', note: 'Morning purchase' });
+  let counter = 0;
+  const push = (e) => { counter += 1; entries.push({ id: id(), clientId: `sample-${counter}`, billId: id(), ts: Date.parse(e.date + 'T10:00:00Z'), outlet: 'Spice Route Cafe', channel: '', note: '', ...e }); };
+  for (let offset = 13; offset >= 0; offset--) {
+    const date = addDays(t, -offset);
+    const factor = dayFactors[13 - offset] ?? 1;
+    for (const item of SAMPLE_ITEMS) {
+      if (item.baseQty === 0) continue;
+      let remaining = Math.max(1, Math.round(item.baseQty * factor * (0.9 + rand() * 0.2)));
+      while (remaining > 0) {
+        const qty = Math.min(remaining, 1 + Math.floor(rand() * 3));
+        remaining -= qty;
+        push({ type: 'sale', date, itemId: byName[item.name].id, itemName: item.name, category: item.category, qty,
+          amount: qty * item.price, costAmount: qty * item.cost,
+          payment: payments[Math.floor(rand() * payments.length)],
+          channel: channels[Math.floor(rand() * channels.length)],
+          staff: staffNames[Math.floor(rand() * staffNames.length)] });
+      }
+    }
+    const expenses = [
+      ['Vegetables & Dairy', 1400 + Math.round(rand() * 700)],
+      ['Packaging', 350 + Math.round(rand() * 300)],
+      offset % 2 === 0 ? ['Gas / Fuel', 900 + Math.round(rand() * 400)] : ['Transport', 400 + Math.round(rand() * 250)],
+    ];
+    if (offset === 3) expenses.push(['Staff Salary Advance', 6000]);
+    if (offset === 0) expenses.push(['Electricity', 1850]);
+    for (const [category, amount] of expenses)
+      push({ type: 'expense', date, itemId: null, itemName: '', category, qty: 0, amount, costAmount: 0,
+        payment: category.includes('Salary') ? 'Cash' : 'UPI', staff: 'Owner' });
+  }
+  for (const [name, qty, daysAgo] of [['Paneer Tikka', 20, 2], ['Cold Coffee', 24, 1], ['Butter Chicken', 30, 1]]) {
+    const item = byName[name];
+    push({ type: 'stock_in', date: addDays(t, -daysAgo), itemId: item.id, itemName: name, category: 'Purchase', qty,
+      amount: qty * item.cost, costAmount: qty * item.cost, payment: '—', staff: 'Priya Nair', note: 'Supplier delivery' });
+  }
   return {
-    business: { name: 'Spice Route Cafe', type: 'Restaurant / Cafe', sample: true },
-    pins: { owner: sha(process.env.OWNER_PIN || '1234'), staff: [{ name: 'Arjun', pin: sha(process.env.STAFF_PIN_1 || '1111') }, { name: 'Priya', pin: sha(process.env.STAFF_PIN_2 || '2222') }] },
+    business: { name: 'Spice Route Cafe', type: 'Restaurant / Cafe', ownerName: 'Owner', sample: true, trialStart: t, lastDayClose: '' },
+    pins: { owner: sha(process.env.OWNER_PIN || '1234'), staff: [{ name: 'Arjun Mehta', pin: sha(process.env.STAFF_PIN_1 || '1111') }, { name: 'Priya Nair', pin: sha(process.env.STAFF_PIN_2 || '2222') }] },
     items, entries,
   };
 }
@@ -56,7 +89,15 @@ function seed() {
 let state;
 function load() {
   try { state = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
-  catch { state = seed(); save(); }
+  catch { state = seed(); save(); return; }
+  // Old simplified sample (no units / old menu) -> ported Muse sample.
+  // Only the labelled tutorial sample is replaced; real data is never touched.
+  if (state.business?.sample && !state.items?.some(i => i.unit)) {
+    const pins = state.pins;
+    state = seed();
+    if (pins) state.pins = pins;
+    save();
+  }
 }
 function save() {
   fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
@@ -106,8 +147,10 @@ function publicProof() {
   const ref = refDate(), rows = salesOn(ref);
   const sales = money(sum(rows, e => e.amount));
   const profit = sales - money(sum(rows, e => e.costAmount)) - money(sum(state.entries.filter(e => e.type === 'expense' && e.date === ref), e => e.amount));
-  const a = autopsy().comparisons.lastWeek;
-  return { refDate: ref, sales, profit, biggestLeak: a.biggestLeak };
+  const leak = breakdown(ref, addDays(ref, -1), 'itemName').find(d => d.change < 0) || null;
+  return { refDate: ref, date: ref, sales, profit, orders: rows.length,
+    biggestLeak: leak, leakName: leak?.name || '', leakAmount: leak?.change || 0,
+    counterfactualSales: leak ? sales - leak.change : sales };
 }
 
 // ---------- auth ----------
@@ -180,12 +223,12 @@ const server = http.createServer(async (req, res) => {
           made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'sale', itemId: item.id, itemName: item.name, category: item.category, qty: line.qty, amount: money(item.price * line.qty), costAmount: money(item.cost * line.qty), payment: b.payment || 'UPI', outlet: b.outlet || 'Main', channel: b.channel || 'Dine-in', staff: who.name, note: b.note || '' });
         }
       } else if (b.kind === 'expense') {
-        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'expense', itemName: String(b.name || 'Expense').slice(0, 80), category: 'Expense', qty: 1, amount: money(b.amount), costAmount: 0, payment: b.payment || 'Cash', outlet: b.outlet || 'Main', channel: '', staff: who.name, note: b.note || '' });
+        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'expense', itemName: String(b.name || '').slice(0, 80), category: String(b.category || b.name || 'Expense').slice(0, 60), qty: 0, amount: money(b.amount), costAmount: 0, payment: b.payment || 'Cash', outlet: b.outlet || 'Main', channel: '', staff: who.name, note: b.note || '' });
       } else if (b.kind === 'stock_in' || b.kind === 'stock_out') {
         const item = state.items.find(i => i.id === b.itemId);
         if (!item || !(b.qty > 0)) return send(res, 400, { error: 'Pick item and quantity' });
         item.stock += b.kind === 'stock_in' ? b.qty : -b.qty;
-        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: b.kind, itemId: item.id, itemName: item.name, category: item.category, qty: b.qty, amount: 0, costAmount: 0, payment: '', outlet: b.outlet || 'Main', channel: '', staff: who.name, note: b.note || '' });
+        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: b.kind, itemId: item.id, itemName: item.name, category: item.category, qty: b.qty, amount: money(item.cost * b.qty), costAmount: money(item.cost * b.qty), payment: '', outlet: b.outlet || 'Main', channel: '', staff: who.name, note: b.note || '' });
       } else return send(res, 400, { error: 'Unknown kind' });
       if (!made.length) return send(res, 400, { error: 'Nothing to save' });
       state.entries.push(...made); save();
@@ -210,7 +253,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/items') {
       if (!ownerOnly()) return;
       const b = await body(req);
-      const item = { id: b.id || id(), name: String(b.name || '').slice(0, 80), category: String(b.category || 'General').slice(0, 40), price: money(b.price), cost: money(b.cost), stock: Number(b.stock) || 0, reorder: Number(b.reorder) || 0 };
+      const item = { id: b.id || id(), name: String(b.name || '').slice(0, 80), category: String(b.category || 'General').slice(0, 40), price: money(b.price), cost: money(b.cost), stock: Number(b.stock) || 0, reorder: Number(b.reorder) || 0, unit: String(b.unit || 'pc').slice(0, 20) };
       if (!item.name) return send(res, 400, { error: 'Item name required' });
       const ix = state.items.findIndex(i => i.id === item.id);
       if (ix >= 0) state.items[ix] = item; else state.items.push(item);
@@ -237,6 +280,8 @@ const server = http.createServer(async (req, res) => {
       if (b.mode === 'real') { state.entries = []; state.business.sample = false; }
       if (b.businessName) state.business.name = String(b.businessName).slice(0, 80);
       if (b.businessType) state.business.type = String(b.businessType).slice(0, 60);
+      if (b.ownerName) state.business.ownerName = String(b.ownerName).slice(0, 60);
+      if (b.mode === 'closeDay') state.business.lastDayClose = b.date || todayStr();
       if (b.ownerPin) state.pins.owner = sha(String(b.ownerPin));
       if (Array.isArray(b.staff)) state.pins.staff = b.staff.filter(s => s.name && s.pin).map(s => ({ name: String(s.name).slice(0, 40), pin: sha(String(s.pin)) }));
       save(); return send(res, 200, { ok: true });
@@ -248,6 +293,68 @@ const server = http.createServer(async (req, res) => {
       if (!b.business || !Array.isArray(b.items) || !Array.isArray(b.entries)) return send(res, 400, { error: 'Invalid backup file' });
       state.business = b.business; state.items = b.items; state.entries = b.entries; save();
       return send(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/onboarding') {
+      if (!ownerOnly()) return;
+      const b = await body(req);
+      if (!b.businessName || !Array.isArray(b.items) || !b.items.length)
+        return send(res, 400, { error: 'Business name and at least one item required' });
+      state.business = { name: String(b.businessName).slice(0, 80), type: String(b.businessType || 'Other').slice(0, 60),
+        ownerName: String(b.ownerName || 'Owner').slice(0, 60), sample: false, trialStart: todayStr(), lastDayClose: '' };
+      state.items = b.items.slice(0, 200).map(i => ({ id: id(), name: String(i.name || '').slice(0, 80),
+        category: String(i.category || 'General').slice(0, 40), price: money(i.price), cost: money(i.cost),
+        stock: Number(i.stock) || 0, reorder: Number(i.reorder) || 0, unit: String(i.unit || 'pc').slice(0, 20) }))
+        .filter(i => i.name);
+      state.entries = [];
+      if (b.ownerPin) state.pins.owner = sha(String(b.ownerPin));
+      if (Array.isArray(b.staff)) state.pins.staff = b.staff.filter(s2 => s2.name && s2.pin)
+        .map(s2 => ({ name: String(s2.name).slice(0, 40), pin: sha(String(s2.pin)) }));
+      save(); return send(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/staff') {
+      if (!ownerOnly()) return;
+      const b = await body(req);
+      if (!b.name || !/^\d{4,6}$/.test(String(b.pin || ''))) return send(res, 400, { error: 'Staff name and 4-6 digit PIN required' });
+      state.pins.staff = state.pins.staff.filter(s2 => s2.name !== String(b.name).slice(0, 40));
+      state.pins.staff.push({ name: String(b.name).slice(0, 40), pin: sha(String(b.pin)) });
+      save(); return send(res, 200, { ok: true });
+    }
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/staff/')) {
+      if (!ownerOnly()) return;
+      const name = decodeURIComponent(url.pathname.slice('/api/staff/'.length));
+      state.pins.staff = state.pins.staff.filter(s2 => s2.name !== name);
+      save(); return send(res, 200, { ok: true });
+    }
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/items/')) {
+      if (!ownerOnly()) return;
+      const iid = decodeURIComponent(url.pathname.slice('/api/items/'.length));
+      state.items = state.items.filter(i => i.id !== iid);
+      save(); return send(res, 200, { deleted: 1 });
+    }
+    if ((req.method === 'PUT' || req.method === 'PATCH') && url.pathname.startsWith('/api/entries/')) {
+      if (!ownerOnly()) return;
+      const eid = decodeURIComponent(url.pathname.slice('/api/entries/'.length));
+      const e = state.entries.find(x => x.id === eid);
+      if (!e) return send(res, 404, { error: 'Not found' });
+      const b = await body(req);
+      const item = state.items.find(i => i.id === e.itemId);
+      const oldQty = e.qty;
+      if (b.qty !== undefined && e.type !== 'expense') e.qty = Number(b.qty) || 0;
+      if (item && e.type === 'sale' && e.note !== 'import') item.stock += oldQty - e.qty;
+      if (item && e.type === 'stock_in') item.stock += e.qty - oldQty;
+      if (item && e.type === 'stock_out') item.stock += oldQty - e.qty;
+      if (b.amount !== undefined) e.amount = money(b.amount);
+      else if (item && e.type === 'sale') e.amount = money(item.price * e.qty);
+      if (item && e.type === 'sale') e.costAmount = money(item.cost * e.qty);
+      if (b.payment) e.payment = String(b.payment).slice(0, 20);
+      if (b.category !== undefined) e.category = String(b.category).slice(0, 60);
+      if (b.note !== undefined) e.note = String(b.note).slice(0, 200);
+      if (b.date) e.date = String(b.date).slice(0, 10);
+      if (b.outlet !== undefined) e.outlet = String(b.outlet).slice(0, 60);
+      if (b.channel !== undefined) e.channel = String(b.channel).slice(0, 40);
+      save(); return send(res, 200, { ok: true, entry: e });
     }
 
     return send(res, 404, { error: 'Not found' });

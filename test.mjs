@@ -29,7 +29,7 @@ try {
 
   const owner = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '1234' }) })).j;
   const staff = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '1111' }) })).j;
-  check('owner + staff login', owner.role === 'owner' && staff.role === 'staff' && staff.name === 'Arjun');
+  check('owner + staff login', owner.role === 'owner' && staff.role === 'staff' && staff.name === 'Arjun Mehta');
 
   const staffState = (await call('/api/state', {}, staff.token)).j;
   check('staff redacted (no cost)', staffState.items.every(i => i.cost === undefined) && staffState.entries.every(e => e.costAmount === undefined));
@@ -50,7 +50,7 @@ try {
   check('stock decremented', st2.items.find(i => i.id === bc.id).stock === bc.stock - 2 && st2.items.find(i => i.id === gn.id).stock === gn.stock - 1);
 
   const today = new Date().toISOString().slice(0, 10);
-  const rows = [{ date: today, outlet: 'Main', itemName: 'Biryani', channel: 'Delivery', qty: 3, amount: 840 }];
+  const rows = [{ date: today, outlet: 'Spice Route Cafe', itemName: 'Hyderabadi Biryani', channel: 'Zomato', qty: 3, amount: 840 }];
   const imp1 = (await call('/api/import', { method: 'POST', body: JSON.stringify({ rows }) }, owner.token)).j;
   const imp2 = (await call('/api/import', { method: 'POST', body: JSON.stringify({ rows }) }, owner.token)).j;
   check('import + dedupe', imp1.saved === 1 && imp2.saved === 0 && imp2.duplicates === 1, JSON.stringify({ imp1, imp2 }));
@@ -63,8 +63,23 @@ try {
   }
   check('autopsy biggest leak named', !!a.comparisons.lastWeek.biggestLeak, JSON.stringify(a.comparisons.lastWeek.biggestLeak));
 
+  check('ported Muse sample: 10 items with units', st.items.length === 10 && st.items.every(i => i.unit)
+    && !!st.items.find(i => i.name === 'Cold Coffee' && i.price === 180 && i.unit === 'glass')
+    && !!st.items.find(i => i.name === 'Seasonal Soup'), st.items.map(i => i.name).join(','));
+  check('sample proof orders + leak', pub.j.proof.orders > 50 && !!pub.j.proof.leakName, JSON.stringify(pub.j.proof));
+  const staffAdd = await call('/api/staff', { method: 'POST', body: JSON.stringify({ name: 'Ravi', pin: '3333' }) }, owner.token);
+  const ravi = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '3333' }) })).j;
+  check('add staff PIN', staffAdd.status === 200 && ravi.role === 'staff' && ravi.name === 'Ravi');
+  const editTarget = st2.entries.find(e => e.type === 'expense');
+  const edited = await call('/api/entries/' + editTarget.id, { method: 'PUT', body: JSON.stringify({ amount: 999 }) }, owner.token);
+  check('edit entry', edited.status === 200 && edited.j.entry.amount === 999);
+  const soup = st.items.find(i => i.name === 'Seasonal Soup');
+  const delItem = await call('/api/items/' + soup.id, { method: 'DELETE' }, owner.token);
+  check('delete item', delItem.status === 200);
+
   const home = await fetch(base + '/');
-  check('index served', home.status === 200 && (await home.text()).includes('Ultron'));
+  const homeText = await home.text();
+  check('index served, Muse UI ported', home.status === 200 && homeText.includes('Learn Ultron in 4 taps') && homeText.includes('nav class="mob"') && homeText.includes('Sample proof'));
 } finally {
   srv.kill();
   fs.rmSync(dir, { recursive: true, force: true });
