@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ultron — Mini-SAP</title>
+<style>
+:root{--blue:#2563eb;--ink:#1f2937;--mut:#6b7280;--line:#e5e7eb;--bg:#f3f4f6;--card:#fff;--green:#15803d;--red:#b45309}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);font-size:15px}
+.wrap{max-width:960px;margin:0 auto;padding:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0}
+h1{font-size:20px;margin:2px 0}h2{font-size:16px;margin:4px 0 10px}h3{font-size:14px;margin:12px 0 6px}
+.mut{color:var(--mut);font-size:13px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{background:var(--blue);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-size:14px;cursor:pointer}
+button.ghost{background:#fff;color:var(--ink);border:1px solid var(--line)}button:disabled{opacity:.5}
+input,select,textarea{padding:9px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:#fff;color:var(--ink)}
+textarea{width:100%;min-height:80px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.tabs button{background:#fff;color:var(--ink);border:1px solid var(--line)}
+.tabs button.on{background:var(--blue);color:#fff;border-color:var(--blue)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.kpi b{font-size:20px;display:block}.kpi span{color:var(--mut);font-size:12px}
+.pos{color:var(--green)}.neg{color:var(--red)}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left}
+.items{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px}
+.item{border:1px solid var(--line);border-radius:10px;padding:10px;background:#fff;text-align:left;color:var(--ink);width:100%}
+.item b{display:block;font-size:14px}.badge{display:inline-block;padding:3px 9px;border-radius:99px;background:#eef2ff;color:var(--blue);font-size:12px}
+.badge.live{background:#dcfce7;color:var(--green)}.badge.off{background:#fef3c7;color:var(--red)}
+.bar{display:flex;align-items:flex-end;gap:6px;height:90px}.bar div{flex:1;background:var(--blue);border-radius:4px 4px 0 0;min-height:3px}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:18px;text-align:center;color:var(--mut)}
+.drop.over{border-color:var(--blue);color:var(--blue)}
+.pin{font-size:22px;letter-spacing:6px;text-align:center;width:180px}
+.hide{display:none}.msg{font-size:13px;margin:6px 0}
+</style></head><body><div class="wrap">
+<div class="row" style="justify-content:space-between">
+  <div><h1>Ultron — Mini-SAP</h1><div class="mut" id="bizLine">Mini-SAP for small businesses</div></div>
+  <div class="row"><span class="badge" id="netBadge">…</span><span class="badge hide" id="whoBadge"></span>
+  <button class="ghost hide" id="lockBtn">Lock</button></div>
+</div>
+
+<!-- LOGIN -->
+<section id="loginView">
+  <div class="card" id="proofCard"><h2>Sample proof</h2><div id="proofBody" class="mut">Loading…</div></div>
+  <div class="card" style="text-align:center">
+    <h2>Enter PIN</h2>
+    <div class="row" style="justify-content:center" id="pinHints"></div>
+    <p><input class="pin" id="pinInput" inputmode="numeric" type="password" maxlength="8" placeholder="••••"></p>
+    <button id="loginBtn">Unlock</button><div class="msg neg" id="loginMsg"></div>
+    <p class="mut">Free 7-day trial · ₹3,999 setup · optional ₹999/month · no advance</p>
+  </div>
+</section>
+
+<!-- APP -->
+<section id="appView" class="hide">
+  <div class="tabs" id="tabs"></div>
+  <div id="tabBody"></div>
+</section>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const inr=n=>'₹'+Math.round(n||0).toLocaleString('en-IN');
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let token=sessionStorage.getItem('ultronToken')||'', role='', myName='', S=null, tab='Dashboard';
+let cart=new Map(); // itemId -> qty
+const queue=()=>JSON.parse(localStorage.getItem('ultronQueue')||'[]');
+const setQueue=q=>{localStorage.setItem('ultronQueue',JSON.stringify(q));badge();};
+function badge(live){const b=$('#netBadge');const q=queue().length;
+  if(live===undefined)live=b.dataset.live==='1'; b.dataset.live=live?'1':'0';
+  b.className='badge '+(live?'live':'off'); b.textContent=(live?'Live · synced':'Offline')+(q?` · ${q} queued`:'');}
+async function api(path,opts={}){
+  try{const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opts.headers||{})}});
+    badge(true); const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(j.error||r.status); return j;
+  }catch(e){ if(e instanceof TypeError)badge(false); throw e; }
+}
+async function loadPublic(){
+  const p=await api('/api/public');
+  $('#bizLine').textContent=`${p.business.name} · ${p.business.type}${p.business.sample?' · tutorial sample':''}`;
+  if(p.proof){const l=p.proof.biggestLeak;
+    $('#proofBody').innerHTML=`<b>Sample dashboard</b> (${p.proof.refDate}) — Sales <b>${inr(p.proof.sales)}</b> · Profit <b>${inr(p.proof.profit)}</b>`+
+    (l?` · Biggest leak <b class="neg">${esc(l.name)} ${inr(l.change)}</b> vs last week`:'')+
+    `<br>Touch everything, nothing breaks. Set up your real business after unlock.`;
+    $('#pinHints').innerHTML='<button class="ghost" data-pin="1234">Owner PIN 1234</button><button class="ghost" data-pin="1111">Staff PIN 1111</button>';
+    document.querySelectorAll('[data-pin]').forEach(b=>b.onclick=()=>{$('#pinInput').value=b.dataset.pin;login();});
+  }else{$('#proofBody').textContent='Enter your PIN to open your business dashboard.';$('#pinHints').innerHTML='';}
+}
+async function login(){
+  try{const j=await api('/api/login',{method:'POST',body:JSON.stringify({pin:$('#pinInput').value})});
+    token=j.token;role=j.role;myName=j.name;sessionStorage.setItem('ultronToken',token);
+    $('#loginView').classList.add('hide');$('#appView').classList.remove('hide');
+    $('#whoBadge').classList.remove('hide');$('#whoBadge').textContent=(role==='owner'?'Owner':'Staff')+' · '+myName;
+    $('#lockBtn').classList.remove('hide'); await refresh(); flushQueue();
+  }catch(e){$('#loginMsg').textContent=e.message;}
+}
+$('#loginBtn').onclick=login;
+$('#pinInput').addEventListener('keydown',e=>{if(e.key==='Enter')login();});
+$('#lockBtn').onclick=()=>{token='';sessionStorage.removeItem('ultronToken');location.reload();};
+async function refresh(){S=await api('/api/state');renderTabs();render();}
+function tabsList(){return ['Dashboard','Quick Entry',...(role==='owner'?['Autopsy']:[]),'Inventory','Records','Day Close',...(role==='owner'?['Setup']:[])];}
+function renderTabs(){$('#tabs').innerHTML=tabsList().map(t=>`<button class="${t===tab?'on':''}" data-tab="${t}">${t}</button>`).join('');
+  document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;renderTabs();render();});}
+const salesOn=d=>S.entries.filter(e=>e.type==='sale'&&e.date===d);
+const sum=(r,f)=>r.reduce((a,x)=>a+(Number(f(x))||0),0);
+const addDays=(d,n)=>{const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10);};
+function render(){({Dashboard:vDash,'Quick Entry':vQuick,Autopsy:vAutopsy,Inventory:vInv,Records:vRecords,'Day Close':vClose,Setup:vSetup}[tab]||vDash)();}
+
+function vDash(){
+  const ref=S.refDate, rows=salesOn(ref), y=salesOn(addDays(ref,-1));
+  const sales=sum(rows,e=>e.amount), bills=new Set(rows.map(e=>e.billId)).size;
+  const exp=sum(S.entries.filter(e=>e.type==='expense'&&e.date===ref),e=>e.amount);
+  const profit=sales-sum(rows,e=>e.costAmount)-exp;
+  const pay={};rows.forEach(e=>pay[e.payment]=(pay[e.payment]||0)+e.amount);
+  const byItem={};rows.forEach(e=>byItem[e.itemName]=(byItem[e.itemName]||0)+e.amount);
+  const top=Object.entries(byItem).sort((a,b)=>b[1]-a[1]);
+  const low=S.items.filter(i=>i.stock<=i.reorder);
+  const days=[...Array(7)].map((_,i)=>addDays(ref,i-6));
+  const vals=days.map(d=>sum(salesOn(d),e=>e.amount)), mx=Math.max(...vals,1);
+  $('#tabBody').innerHTML=`
+  <div class="card"><h2>${esc(S.business.name)} — ${ref}${S.business.sample?' <span class="badge">sample</span>':''}</h2>
+   <div class="grid">
+    <div class="kpi"><span>Sales</span><b>${inr(sales)}</b><span class="${sales>=sum(y,e=>e.amount)?'pos':'neg'}">vs yesterday ${inr(sum(y,e=>e.amount))}</span></div>
+    <div class="kpi"><span>Bills</span><b>${bills}</b><span>avg ${inr(bills?sales/bills:0)}</span></div>
+    <div class="kpi"><span>Expenses</span><b>${inr(exp)}</b></div>
+    ${role==='owner'?`<div class="kpi"><span>Profit</span><b class="${profit>=0?'pos':'neg'}">${inr(profit)}</b></div>`:''}
+   </div>
+   <h3>Payment split</h3>${Object.entries(pay).map(([k,v])=>`${esc(k)} <b>${inr(v)}</b>`).join(' · ')||'<span class="mut">No sales yet</span>'}
+   <h3>Last 7 days</h3><div class="bar">${vals.map(v=>`<div title="${inr(v)}" style="height:${Math.max(3,v/mx*100)}%"></div>`).join('')}</div>
+   <div class="mut">${days[0]} → ${ref}</div></div>
+  <div class="card"><h2>Top items</h2>${top.slice(0,5).map(([n,v])=>`<div class="row" style="justify-content:space-between"><span>${esc(n)}</span><b>${inr(v)}</b></div>`).join('')||'<span class="mut">—</span>'}
+   ${top.length>1?`<p class="mut">Slowest: ${esc(top[top.length-1][0])} ${inr(top[top.length-1][1])}</p>`:''}</div>
+  <div class="card"><h2>Low stock</h2>${low.map(i=>`<div class="row" style="justify-content:space-between"><span>${esc(i.name)}</span><b class="neg">${i.stock} left</b></div>`).join('')||'<span class="pos">All stocked</span>'}</div>`;
+}
+
+async function postEntry(payload){
+  payload.clientId=payload.clientId||crypto.randomUUID();
+  try{const j=await api('/api/entries',{method:'POST',body:JSON.stringify(payload)});await refresh();return j;}
+  catch(e){ if(e instanceof TypeError){const q=queue();q.push(payload);setQueue(q);return{queued:true};} throw e; }
+}
+async function flushQueue(){
+  let q=queue(); if(!q.length||!token)return;
+  const left=[];
+  for(const p of q){try{await api('/api/entries',{method:'POST',body:JSON.stringify(p)});}catch{left.push(p);}}
+  setQueue(left); if(left.length<q.length)refresh();
+}
+window.addEventListener('online',flushQueue);
+
+function vQuick(){
+  const cartRows=[...cart.entries()].map(([itemId,qty])=>({item:S.items.find(i=>i.id===itemId),qty})).filter(r=>r.item);
+  const total=sum(cartRows,r=>r.item.price*r.qty);
+  const margin=sum(cartRows,r=>(r.item.price-(r.item.cost||0))*r.qty);
+  $('#tabBody').innerHTML=`
+  <div class="card"><h2>Sale — tap items, multi-item bill</h2>
+   <div class="items">${S.items.map(i=>`<button class="item" data-add="${i.id}"><b>${esc(i.name)}</b>${inr(i.price)} · stock ${i.stock}${cart.get(i.id)?` · <b>×${cart.get(i.id)}</b>`:''}</button>`).join('')}</div>
+   ${cartRows.length?`<table>${cartRows.map(r=>`<tr><td>${esc(r.item.name)}${r.qty>r.item.stock?' <span class="neg">over stock</span>':''}</td>
+     <td><button class="ghost" data-dec="${r.item.id}">−</button> ${r.qty} <button class="ghost" data-inc="${r.item.id}">+</button></td>
+     <td>${inr(r.item.price*r.qty)}</td><td><button class="ghost" data-del="${r.item.id}">✕</button></td></tr>`).join('')}</table>
+     <p><b>Total ${inr(total)}</b>${role==='owner'?` · margin ${inr(margin)}`:''}</p>`:'<p class="mut">Tap items to build the bill.</p>'}
+   <div class="row"><select id="pay"><option>UPI</option><option>Cash</option><option>Card</option></select>
+    <input id="outlet" value="Main" size="8"><select id="channel"><option>Dine-in</option><option>Delivery</option><option>Takeaway</option></select>
+    <button id="saveSale" ${cartRows.length?'':'disabled'}>Save bill</button>
+    <button class="ghost" id="clearCart">Clear</button></div><div class="msg" id="qMsg"></div></div>
+  <div class="card"><h2>Expense</h2><div class="row">
+    <input id="expName" placeholder="What for"><input id="expAmt" type="number" placeholder="₹ amount">
+    <button id="saveExp">Save expense</button></div></div>
+  <div class="card"><h2>Stock in / out</h2><div class="row">
+    <select id="stkItem">${S.items.map(i=>`<option value="${i.id}">${esc(i.name)} (${i.stock})</option>`).join('')}</select>
+    <input id="stkQty" type="number" value="1" style="width:80px">
+    <button id="stkIn">Stock in</button><button class="ghost" id="stkOut">Stock out</button></div></div>
+  ${role==='owner'?importCard():''}`;
+  const rerender=()=>vQuick();
+  document.querySelectorAll('[data-add]').forEach(b=>b.onclick=()=>{cart.set(b.dataset.add,(cart.get(b.dataset.add)||0)+1);rerender();});
+  document.querySelectorAll('[data-inc]').forEach(b=>b.onclick=()=>{cart.set(b.dataset.inc,cart.get(b.dataset.inc)+1);rerender();});
+  document.querySelectorAll('[data-dec]').forEach(b=>b.onclick=()=>{const q=cart.get(b.dataset.dec)-1;q>0?cart.set(b.dataset.dec,q):cart.delete(b.dataset.dec);rerender();});
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{cart.delete(b.dataset.del);rerender();});
+  $('#clearCart').onclick=()=>{cart.clear();rerender();};
+  $('#saveSale').onclick=async()=>{try{
+    const j=await postEntry({kind:'sale',lines:cartRows.map(r=>({itemId:r.item.id,qty:r.qty})),payment:$('#pay').value,outlet:$('#outlet').value,channel:$('#channel').value});
+    cart.clear(); if(j.queued){$('#qMsg').textContent='Offline — bill queued, will sync.';rerender();}
+  }catch(e){$('#qMsg').textContent=e.message;}};
+  $('#saveExp').onclick=async()=>{await postEntry({kind:'expense',name:$('#expName').value,amount:Number($('#expAmt').value)});};
+  $('#stkIn').onclick=async()=>{await postEntry({kind:'stock_in',itemId:$('#stkItem').value,qty:Number($('#stkQty').value)});};
+  $('#stkOut').onclick=async()=>{await postEntry({kind:'stock_out',itemId:$('#stkItem').value,qty:Number($('#stkQty').value)});};
+  if(role==='owner')wireImport();
+}
+
+// ---------- import (CSV / paste / xlsx) ----------
+let importRows=[];
+function importCard(){return `<div class="card"><h2>Import sales (owner)</h2>
+ <div class="drop" id="drop">Drop Excel (.xlsx) or CSV here, or <label style="color:var(--blue);cursor:pointer">pick file<input type="file" id="filePick" accept=".xlsx,.xls,.csv" hidden></label></div>
+ <h3>Or paste rows</h3><textarea id="pasteBox" placeholder="date, outlet, item, channel, qty, amount"></textarea>
+ <div class="row"><button class="ghost" id="previewPaste">Preview paste</button>
+ <button id="doImport" disabled>Import</button></div><div id="importPreview" class="msg"></div></div>`;}
+const SYN={date:['date','day'],outlet:['outlet','branch','store'],itemName:['item','dish','product','name'],channel:['channel','source'],qty:['qty','quantity','orders','units'],amount:['amount','revenue','sales','total','price'],payment:['payment','pay'],category:['category']};
+function parseDate(v){
+  if(v==null||v==='')return null;
+  if(typeof v==='number'&&v>20000){const d=new Date(Date.UTC(1899,11,30)+v*864e5);return d.toISOString().slice(0,10);}
+  const s=String(v).trim();
+  let m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/); if(m)return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
+  m=s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/); if(m)return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+  const d=new Date(s); return isNaN(d)?null:d.toISOString().slice(0,10);
+}
+const num=v=>Number(String(v??'').replace(/[₹,]/g,''))||0;
+function rowsFromTable(table){
+  if(!table.length)return{rows:[],skipped:0};
+  const head=table[0].map(c=>String(c??'').trim().toLowerCase());
+  const col={}; let hasHead=false;
+  for(const[k,syns]of Object.entries(SYN)){const ix=head.findIndex(h=>syns.includes(h)); if(ix>=0){col[k]=ix;hasHead=true;}}
+  if(!hasHead){Object.keys(SYN).forEach((k,i)=>col[k]=i);} // date,outlet,item,channel,qty,amount...
+  const body=hasHead?table.slice(1):table; const rows=[];let skipped=0;
+  for(const r of body){
+    const date=parseDate(r[col.date]), itemName=String(r[col.itemName]??'').trim(), amount=num(r[col.amount]);
+    if(!date||!itemName||!amount){if(r.some(c=>String(c??'').trim()))skipped++;continue;}
+    rows.push({date,outlet:String(r[col.outlet]??'Main').trim()||'Main',itemName,channel:String(r[col.channel]??'Imported').trim()||'Imported',
+      qty:num(r[col.qty])||1,amount,payment:String(r[col.payment]??'UPI').trim()||'UPI',category:String(r[col.category]??'').trim()});
+  }
+  return{rows,skipped};
+}
+function splitDelimited(text){
+  const lines=text.trim().split(/\r?\n/).filter(l=>l.trim());
+  const delim=lines[0]&&lines[0].includes('\t')?'\t':',';
+  return lines.map(l=>l.split(delim).map(c=>c.trim().replace(/^"|"$/g,'')));
+}
+async function xlsxTable(buf){
+  // Minimal XLSX reader: unzip (deflate-raw) + sharedStrings + first sheet.
+  const dv=new DataView(buf), u8=new Uint8Array(buf), files={};
+  for(let i=0;i<u8.length-4;i++){
+    if(dv.getUint32(i,true)!==0x04034b50)continue;
+    const method=dv.getUint16(i+8,true), csize=dv.getUint32(i+18,true);
+    const nlen=dv.getUint16(i+26,true), elen=dv.getUint16(i+28,true);
+    const name=new TextDecoder().decode(u8.slice(i+30,i+30+nlen));
+    const start=i+30+nlen+elen, comp=u8.slice(start,start+csize);
+    if(csize&&method===8){
+      const ds=new DecompressionStream('deflate-raw');
+      files[name]=await new Response(new Blob([comp]).stream().pipeThrough(ds)).text();
+    }else if(csize)files[name]=new TextDecoder().decode(comp);
+    i=start+csize-1;
+  }
+  const shared=[];
+  if(files['xl/sharedStrings.xml']){
+    const doc=new DOMParser().parseFromString(files['xl/sharedStrings.xml'],'text/xml');
+    doc.querySelectorAll('si').forEach(si=>shared.push([...si.querySelectorAll('t')].map(t=>t.textContent).join('')));
+  }
+  const sheetName=Object.keys(files).find(n=>/^xl\/worksheets\/sheet1\.xml$/.test(n))||Object.keys(files).find(n=>n.startsWith('xl/worksheets/'));
+  if(!sheetName)throw new Error('No sheet found — save as .xlsx or CSV');
+  const doc=new DOMParser().parseFromString(files[sheetName],'text/xml');
+  const table=[];
+  doc.querySelectorAll('row').forEach(row=>{
+    const cells=[];
+    row.querySelectorAll('c').forEach(c=>{
+      const ref=c.getAttribute('r')||'', col=ref.replace(/\d/g,'');
+      let ix=0; for(const ch of col)ix=ix*26+(ch.charCodeAt(0)-64); ix--;
+      const v=c.querySelector('v')?.textContent, inline=c.querySelector('is t')?.textContent;
+      cells[ix]=c.getAttribute('t')==='s'?shared[Number(v)]:(inline??(v!==undefined&&v!==''?Number(v):''));
+    });
+    table.push(cells);
+  });
+  return table;
+}
+function showImportPreview(rows,skipped){
+  importRows=rows;
+  $('#importPreview').innerHTML=rows.length?
+    `<b>${rows.length} rows ready</b>${skipped?`, ${skipped} skipped`:''}<table>${rows.slice(0,5).map(r=>`<tr><td>${r.date}</td><td>${esc(r.outlet)}</td><td>${esc(r.itemName)}</td><td>${r.qty}</td><td>${inr(r.amount)}</td></tr>`).join('')}</table>`:
+    'No valid rows found. Check columns: date, outlet, item, channel, qty, amount.';
+  $('#doImport').disabled=!rows.length;
+}
+function wireImport(){
+  const drop=$('#drop');
+  const handleFile=async f=>{
+    try{
+      const table=/\.csv$/i.test(f.name)?splitDelimited(await f.text()):await xlsxTable(await f.arrayBuffer());
+      const{rows,skipped}=rowsFromTable(table); showImportPreview(rows,skipped);
+    }catch(e){$('#importPreview').textContent='Could not read file: '+e.message+'. Try Save-As .xlsx or CSV.';}
+  };
+  $('#filePick').onchange=e=>e.target.files[0]&&handleFile(e.target.files[0]);
+  drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');};
+  drop.ondragleave=()=>drop.classList.remove('over');
+  drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');const f=e.dataTransfer.files[0];if(f)handleFile(f);};
+  $('#previewPaste').onclick=()=>{const{rows,skipped}=rowsFromTable(splitDelimited($('#pasteBox').value));showImportPreview(rows,skipped);};
+  $('#doImport').onclick=async()=>{
+    const j=await api('/api/import',{method:'POST',body:JSON.stringify({rows:importRows})});
+    $('#importPreview').textContent=`Imported ${j.saved} rows, ${j.duplicates} duplicates skipped.`;
+    importRows=[];$('#doImport').disabled=true; S=await api('/api/state');
+  };
+}
+
+// ---------- autopsy ----------
+async function vAutopsy(){
+  $('#tabBody').innerHTML='<div class="card">Computing…</div>';
+  const a=await api('/api/autopsy');
+  const block=(title,c)=>`<div class="card"><h2>${title}</h2>
+    <p>Today <b>${inr(a.today)}</b> vs ${c.baseDate} <b>${inr(c.baseTotal)}</b> ·
+    <b class="${c.change>=0?'pos':'neg'}">${c.change>=0?'+':'−'}${inr(Math.abs(c.change))}</b></p>
+    ${c.biggestLeak?`<p>Biggest leak: <b class="neg">${esc(c.biggestLeak.name)} ${inr(c.biggestLeak.change)}</b>.
+      If it had held, today would be <b>${inr(c.counterfactual)}</b>.</p>`:'<p class="pos">No item leak.</p>'}
+    ${c.recoveryMoves.length?`<h3>Recovery moves (by rupees)</h3>${c.recoveryMoves.map((m,i)=>`<div>${i+1}. Push <b>${esc(m.name)}</b> — up to ${inr(m.opportunity)} to recover</div>`).join('')}`:''}
+    ${Object.entries(c.dims).map(([dim,rows])=>`<h3>By ${dim}</h3><table>${rows.map(r=>`<tr><td>${esc(r.name)}</td><td class="${r.change>=0?'pos':'neg'}">${r.change>=0?'+':'−'}${inr(Math.abs(r.change))}</td></tr>`).join('')}</table>`).join('')}
+    </div>`;
+  const lw=a.comparisons.lastWeek;
+  const brief=`${S.business.name} ${a.refDate}: Sales ${inr(a.today)} (${lw.change>=0?'+':'−'}${inr(Math.abs(lw.change))} vs last week)`+
+    (lw.biggestLeak?`. Biggest leak ${lw.biggestLeak.name} ${inr(lw.biggestLeak.change)}. If held: ${inr(lw.counterfactual)}.`:'');
+  $('#tabBody').innerHTML=block('Revenue Autopsy — vs same weekday last week',lw)+block('Vs yesterday',a.comparisons.yesterday)+
+   `<div class="card"><h2>WhatsApp owner brief</h2><p>${esc(brief)}</p>
+    <button id="copyBrief">Copy brief</button> <span class="msg" id="copyMsg"></span>
+    <p class="mut">Computed from your entries. Contributions reconcile exactly to the total change.</p></div>`;
+  $('#copyBrief').onclick=async()=>{await navigator.clipboard.writeText(brief);$('#copyMsg').textContent='Copied.';};
+}
+
+// ---------- inventory / records / close / setup ----------
+function vInv(){
+  const value=sum(S.items,i=>i.stock*(i.cost||0));
+  $('#tabBody').innerHTML=`<div class="card"><h2>Inventory${role==='owner'?` · stock value ${inr(value)}`:''}</h2>
+   <table><tr><th>Item</th><th>Price</th>${role==='owner'?'<th>Cost</th>':''}<th>Stock</th><th>Reorder</th><th>Suggest buy</th></tr>
+   ${S.items.map(i=>`<tr><td>${esc(i.name)}<br><span class="mut">${esc(i.category)}</span></td><td>${inr(i.price)}</td>
+     ${role==='owner'?`<td>${inr(i.cost)}</td>`:''}<td class="${i.stock<=i.reorder?'neg':''}">${i.stock}</td><td>${i.reorder}</td>
+     <td>${i.stock<=i.reorder?Math.max(i.reorder*2-i.stock,0):0}</td></tr>`).join('')}</table></div>
+   ${role==='owner'?`<div class="card"><h2>Add / update item</h2><div class="row">
+     <input id="itName" placeholder="Name"><input id="itCat" placeholder="Category">
+     <input id="itPrice" type="number" placeholder="Price ₹" style="width:100px">
+     <input id="itCost" type="number" placeholder="Cost ₹" style="width:100px">
+     <input id="itStock" type="number" placeholder="Stock" style="width:90px">
+     <input id="itReorder" type="number" placeholder="Reorder" style="width:100px">
+     <button id="addItem">Save item</button></div><p class="mut">Same name updates price/cost/stock only if you re-enter all fields.</p></div>`:''}`;
+  if(role==='owner')$('#addItem').onclick=async()=>{
+    const name=$('#itName').value.trim(); const ex=S.items.find(i=>i.name.toLowerCase()===name.toLowerCase());
+    await api('/api/items',{method:'POST',body:JSON.stringify({id:ex?.id,name,category:$('#itCat').value,price:Number($('#itPrice').value),cost:Number($('#itCost').value),stock:Number($('#itStock').value),reorder:Number($('#itReorder').value)})});
+    refresh();
+  };
+}
+function vRecords(){
+  $('#tabBody').innerHTML=`<div class="card"><h2>Records</h2>
+   <input id="recQ" placeholder="Search item / staff / note" style="width:100%"><div id="recList"></div></div>`;
+  const draw=()=>{
+    const q=$('#recQ').value.toLowerCase();
+    const rows=[...S.entries].reverse().filter(e=>!q||JSON.stringify(e).toLowerCase().includes(q)).slice(0,100);
+    $('#recList').innerHTML=`<table><tr><th>Date</th><th>Type</th><th>Item</th><th>Qty</th><th>Amount</th><th>By</th>${role==='owner'?'<th></th>':''}</tr>
+     ${rows.map(e=>`<tr><td>${e.date}</td><td>${e.type}</td><td>${esc(e.itemName)}</td><td>${e.qty}</td><td>${inr(e.amount)}</td><td>${esc(e.staff)}</td>
+      ${role==='owner'?`<td><button class="ghost" data-del-entry="${e.id}">Delete</button></td>`:''}</tr>`).join('')}</table>`;
+    document.querySelectorAll('[data-del-entry]').forEach(b=>b.onclick=async()=>{
+      await api('/api/entries/'+b.dataset.delEntry,{method:'DELETE'});refresh();});
+  };
+  $('#recQ').oninput=draw; draw();
+}
+function vClose(){
+  const ref=S.refDate, rows=salesOn(ref);
+  const sales=sum(rows,e=>e.amount), exp=sum(S.entries.filter(e=>e.type==='expense'&&e.date===ref),e=>e.amount);
+  const profit=sales-sum(rows,e=>e.costAmount)-exp;
+  const summary=`${S.business.name} day-close ${ref}: Sales ${inr(sales)}, bills ${new Set(rows.map(e=>e.billId)).size}, expenses ${inr(exp)}${role==='owner'?', profit '+inr(profit):''}.`;
+  $('#tabBody').innerHTML=`<div class="card"><h2>Day close — ${ref}</h2><p>${esc(summary)}</p>
+   <div class="row"><button id="copyClose">Copy WhatsApp summary</button>
+   <button class="ghost" id="csvBtn">Export entries CSV</button>
+   ${role==='owner'?'<button class="ghost" id="backupBtn">Download backup JSON</button>':''}</div>
+   <div class="msg" id="closeMsg"></div></div>`;
+  $('#copyClose').onclick=async()=>{await navigator.clipboard.writeText(summary);$('#closeMsg').textContent='Copied.';};
+  $('#csvBtn').onclick=()=>{
+    const csv=['date,type,item,qty,amount,payment,outlet,channel,staff',
+      ...S.entries.map(e=>[e.date,e.type,JSON.stringify(e.itemName),e.qty,e.amount,e.payment,e.outlet,e.channel,e.staff].join(','))].join('\n');
+    download(new Blob([csv],{type:'text/csv'}),'ultron-entries.csv');
+  };
+  if(role==='owner')$('#backupBtn').onclick=async()=>{
+    download(new Blob([JSON.stringify(await api('/api/export'),null,2)],{type:'application/json'}),'ultron-backup.json');};
+}
+function download(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();}
+function vSetup(){
+  $('#tabBody').innerHTML=`<div class="card"><h2>Setup</h2>
+   <div class="row"><input id="bizName" value="${esc(S.business.name)}"><input id="bizType" value="${esc(S.business.type)}">
+   <button id="saveBiz">Save business</button></div>
+   <h3>Change PINs</h3><div class="row">
+   <input id="ownerPin" placeholder="New owner PIN" inputmode="numeric">
+   <input id="staff1" placeholder="Staff 1 name + PIN (e.g. Arjun 1111)" size="26">
+   <input id="staff2" placeholder="Staff 2 name + PIN" size="22">
+   <button id="savePins">Save PINs</button></div>
+   <p class="mut">Change the default PINs (1234 / 1111 / 2222) before giving the link to anyone.</p>
+   <h3>Go live / reset</h3><div class="row">
+   <button id="goReal">Start real business (clear sample entries)</button>
+   <button class="ghost" id="resetSample">Reset to sample</button></div>
+   <h3>Restore backup</h3><input type="file" id="restoreFile" accept=".json">
+   <div class="msg" id="setupMsg"></div></div>`;
+  const msg=t=>$('#setupMsg').textContent=t;
+  $('#saveBiz').onclick=async()=>{await api('/api/setup',{method:'POST',body:JSON.stringify({businessName:$('#bizName').value,businessType:$('#bizType').value})});msg('Saved.');refresh();};
+  $('#savePins').onclick=async()=>{
+    const parse=s=>{const m=s.trim().match(/^(.*?)\s+(\d{4,8})$/);return m?{name:m[1],pin:m[2]}:null;};
+    const staff=[$('#staff1').value,$('#staff2').value].map(parse).filter(Boolean);
+    await api('/api/setup',{method:'POST',body:JSON.stringify({ownerPin:$('#ownerPin').value||undefined,staff:staff.length?staff:undefined})});
+    msg('PINs saved. Use the new PIN next unlock.');
+  };
+  $('#goReal').onclick=async()=>{if(confirm('Clear all sample entries and start real? Items stay — edit them in Inventory.')){
+    await api('/api/setup',{method:'POST',body:JSON.stringify({mode:'real'})});refresh();}};
+  $('#resetSample').onclick=async()=>{if(confirm('Reset everything to the sample business?')){
+    await api('/api/setup',{method:'POST',body:JSON.stringify({mode:'resetSample'})});refresh();}};
+  $('#restoreFile').onchange=async e=>{
+    const j=JSON.parse(await e.target.files[0].text());
+    await api('/api/restore',{method:'POST',body:JSON.stringify(j)});msg('Backup restored.');refresh();};
+}
+
+loadPublic().catch(()=>badge(false));
+badge(navigator.onLine);
+</script>
+</body></html>

@@ -1,0 +1,1 @@
+{"description":"Ultron Mini-SAP for small businesses — standalone, zero dependencies","engines":{"node":">=18"},"name":"ultron-mini-sap","private":true,"scripts":{"start":"node server.mjs","test":"node test.mjs"},"type":"module","version":"1.0.0"}
