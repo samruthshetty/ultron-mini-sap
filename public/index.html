@@ -2,6 +2,8 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Ultron — Mini-SAP for small businesses</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#2563eb">
 <style>
 :root{color-scheme:light;--bg:#f5f6f8;--bg2:#fff;--surface:#fff;--surface-alt:#f1f3f5;--text:#1f2937;--dim:#6b7280;--border:#e3e6ea;--accent:#2563eb;--accent2:#60a5fa;--on-accent:#fff;--good:#15803d;--good-bg:#eef7f1;--bad:#c2410c;--bad-bg:#fdf1ec;--warn:#b45309;--warn-bg:#fdf6e9;--radius:12px}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
@@ -492,9 +494,9 @@ function vDash(){
 // ---- Quick Entry (Muse segmented modes; outlet/channel kept) ----
 async function postEntry(payload){
   payload.clientId=payload.clientId||crypto.randomUUID();
-  payload.date=payload.date||todayKey();
+  payload.clientTs=Date.now();payload.date=todayKey(); // server sets date; queued bills keep this as offline original
   try{const j=await api('/api/entries',{method:'POST',body:JSON.stringify(payload)});await refresh();return j;}
-  catch(e){if(e instanceof TypeError){const q=queue();q.push(payload);setQueue(q);render();return{queued:true};}throw e;}
+  catch(e){if(e instanceof TypeError){payload.offline=true;const q=queue();q.push(payload);setQueue(q);render();return{queued:true};}throw e;}
 }
 async function flushQueue(force){
   let q=queue();if(!q.length||!token)return;
@@ -526,10 +528,6 @@ function vEntry(){
       <div><label class="label" for="expNote">Note (optional)</label>
        <input id="expNote" class="input" placeholder="Morning market" value="${esc(U.expNote)}"></div></div>
      <p class="label" style="margin:16px 0 0">Paid by</p>${payBtns(U.payment)}
-     <div class="grid2" style="margin-top:12px">
-      <div><label class="label" for="outletIn">Outlet</label><input id="outletIn" class="input" value="${esc(U.outlet)}"></div>
-      <div><label class="label" for="channelIn">Channel</label><select id="channelIn" class="input">
-       ${['Dine-in','Takeaway','Delivery','Zomato','Swiggy'].map(c=>`<option${U.channel===c?' selected':''}>${c}</option>`).join('')}</select></div></div>
      <button class="btn lg" id="saveExp" style="margin-top:16px">${icon(I.check)} Save expense${Number(U.expAmt)>0?' · '+inrFull(Number(U.expAmt)):''}</button></section>`;
   }else{
     body=`<section class="card" aria-label="${U.mode==='sale'?'Sell items':'Stock entry'}">
@@ -578,10 +576,6 @@ function vEntry(){
      ${U.mode==='sale'?`<p class="label" style="margin:16px 0 0">Customer paid by</p>${payBtns(U.payment)}`:''}
      ${U.mode==='stock_out'?`<p class="label" style="margin:16px 0 0">Reason</p>
        <div class="row" style="margin-top:8px">${['Wastage','Damage','Expired','Used internally','Returned'].map(c=>`<button class="chip${U.stkReason===c?' on':''}" data-reason="${c}">${c}</button>`).join('')}</div>`:''}
-     <div class="grid2" style="margin-top:12px">
-      <div><label class="label" for="outletIn">Outlet</label><input id="outletIn" class="input" value="${esc(U.outlet)}"></div>
-      <div><label class="label" for="channelIn">Channel</label><select id="channelIn" class="input">
-       ${['Dine-in','Takeaway','Delivery','Zomato','Swiggy'].map(c=>`<option${U.channel===c?' selected':''}>${c}</option>`).join('')}</select></div></div>
      <div style="margin-top:12px"><label class="label" for="entryNote">Note (optional)</label>
       <input id="entryNote" class="input" placeholder="${U.mode==='stock_in'?'Supplier name':'Any detail'}" value="${esc(U.note)}"></div>
      <button class="btn lg" id="saveEntry" style="margin-top:16px">${icon(I.check)}
@@ -617,15 +611,14 @@ function vEntry(){
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{U.cart.delete(b.dataset.del);render();});
   document.querySelectorAll('[data-qty]').forEach(inp=>inp.onchange=()=>{const q=Number(inp.value);q>0?U.cart.set(inp.dataset.qty,q):U.cart.delete(inp.dataset.qty);render();});
   const cc=$('#clearCart');if(cc)cc.onclick=()=>{U.cart.clear();render();};
-  const readCommon=()=>{const o=$('#outletIn'),c=$('#channelIn'),n=$('#entryNote');
-    if(o)U.outlet=o.value;if(c)U.channel=c.value;if(n)U.note=n.value;};
+  const readCommon=()=>{const n=$('#entryNote');if(n)U.note=n.value;}; // outlet/channel cut: one-counter defaults server-side
   const se=$('#saveExp');
   if(se)se.onclick=async()=>{
     U.expAmt=$('#expAmt').value;U.expNote=$('#expNote').value;readCommon();
     const amt=Math.round(Number(U.expAmt));
     if(!Number.isFinite(amt)||amt<=0){U.entryError='Enter the expense amount in rupees.';render();return;}
     U.entryError='';
-    const j=await postEntry({kind:'expense',name:'',category:U.expCat,amount:amt,payment:U.payment,outlet:U.outlet,channel:U.channel,note:U.expNote});
+    const j=await postEntry({kind:'expense',name:'',category:U.expCat,amount:amt,payment:U.payment,note:U.expNote});
     U.justSaved=`Expense saved · ${U.expCat} ${inrFull(amt)}`+(j.queued?' (queued offline)':'');
     U.expAmt='';U.expNote='';markTutorial('expense');render();};
   const sd=$('#stkDec'),si=$('#stkInc'),sq=$('#stkQty');
@@ -639,7 +632,7 @@ function vEntry(){
       if(U.mode==='sale'){
         if(!cartLines.length){U.entryError='Tap at least one item above to add it to the bill.';render();return;}
         const j=await postEntry({kind:'sale',lines:cartLines.map(r=>({itemId:r.item.id,qty:r.qty})),
-          payment:U.payment,outlet:U.outlet,channel:U.channel,note:U.note});
+          payment:U.payment,note:U.note});
         const summary=cartLines.length<=3?cartLines.map(r=>`${r.item.name} × ${fmtQty(r.qty)}`).join(', ')
           :`${cartLines.length} items (${fmtQty(sum(cartLines,r=>r.qty))} qty)`;
         U.justSaved=`Sold · ${summary} = ${inrFull(cartTotal)} (${U.payment})`+(j.queued?' (queued offline)':'');
@@ -647,7 +640,7 @@ function vEntry(){
       }else{
         if(!selected){U.entryError='Add an item first (Stock tab → Add item).';render();return;}
         if(!(U.stkQty>0)){U.entryError='Quantity must be above 0.';render();return;}
-        const j=await postEntry({kind:U.mode,itemId:selected.id,qty:U.stkQty,outlet:U.outlet,channel:U.channel,
+        const j=await postEntry({kind:U.mode,itemId:selected.id,qty:U.stkQty,
           note:U.note||(U.mode==='stock_in'?'Supplier delivery':U.stkReason)});
         U.justSaved=(U.mode==='stock_in'?`Stock added · ${selected.name} +${fmtQty(U.stkQty)} ${selected.unit||'pc'}`
           :`Stock removed · ${selected.name} −${fmtQty(U.stkQty)} ${selected.unit||'pc'}`)+(j.queued?' (queued offline)':'');
@@ -1030,8 +1023,8 @@ function vClose(){
   if(role!=='owner'){$('#view').innerHTML='<p class="card">Day-close, backup and settings are owner-only. Staff mode is Quick Entry only.</p>';return;}
   const today=focusDate(),t=dayStats(today),y=dayStats(addDays(today,-1));
   const low=itemStats(today).filter(s=>s.status==='low'||s.status==='out');
-  const summary=whatsappDaySummary(t,y,low);
-  const closedToday=(S.business.lastDayClose||'').startsWith(today);
+  const summary=(today===S.refDate&&S.daySummary)?S.daySummary:whatsappDaySummary(t,y,low);
+  const closedToday=(S.closedDays||[]).includes(today)||(S.business.lastDayClose||'').startsWith(today);
   $('#view').innerHTML=`<div class="stack">
    <div><h2 class="title">Day-Close &amp; Reports</h2>
     <p class="sm mut" style="margin:0">Close the day, send the WhatsApp summary, back everything up in one tap.</p></div>
@@ -1048,11 +1041,12 @@ function vClose(){
     <div class="row" style="margin-top:12px">
      <button class="btn" id="copyClose">${icon(I.msg,16)} Copy WhatsApp summary</button>
      <a class="btn ghost" href="https://wa.me/?text=${encodeURIComponent(summary)}" target="_blank" rel="noreferrer" id="waClose">Open WhatsApp</a>
-     <button class="btn ghost" id="closeDayBtn" ${closedToday?'disabled':''}>${icon(I.check,16)} ${closedToday?'Day closed':'Close day'}</button></div>
+     <button class="btn ghost" id="closeDayBtn">${icon(I.check,16)} ${closedToday?'Reopen day (owner)':'Close & lock day'}</button></div>
+    ${closedToday?'<p class="sm mut" style="margin:8px 0 0">This day is locked — no new, edited or deleted entries until the owner reopens it. Reopening is logged.</p>':''}
    </section>
    <section class="card" aria-label="Export backup restore">
     <div class="sect"><h3>Backup, restore &amp; export</h3></div>
-    <p class="sm mut" style="margin:0">One-tap backup downloads your full business (items, staff PINs, every entry) as a file. Restore brings it all back. Export gives a spreadsheet-ready CSV of records.</p>
+    <p class="sm mut" style="margin:0">One-tap backup downloads your full business (items, every entry, audit log, closed days — PINs stay on the server) as a file. Download one daily and keep it off this device. Restore brings data back. Export gives a spreadsheet-ready CSV.</p>
     <div class="row" style="margin-top:12px">
      <button class="btn" id="backupBtn">${icon(I.download,16)} One-tap backup</button>
      <button class="btn ghost" id="restoreBtn">${icon(I.upload,16)} Restore backup</button>
@@ -1068,7 +1062,7 @@ function vClose(){
       ${BUSINESS_TYPES.map(b=>`<option${S.business.type===b?' selected':''}>${b}</option>`).join('')}</select></div>
      <div><label class="label" for="ownerName">Owner name</label><input id="ownerName" class="input" value="${esc(S.business.ownerName||'Owner')}"></div>
      <div><label class="label" for="newPin">New owner PIN (optional)</label>
-      <input id="newPin" class="input" type="password" inputmode="numeric" placeholder="4–6 digits"></div>
+      <input id="newPin" class="input" type="password" inputmode="numeric" placeholder="6 digits"></div>
     </div>
     <p class="sm" id="bizError" style="font-weight:700;color:var(--bad)"></p>
     <div class="row" style="margin-top:12px">
@@ -1089,10 +1083,15 @@ function vClose(){
     <div style="display:grid;gap:12px;margin-top:12px" class="staffgrid">
      <style>@media(min-width:640px){.staffgrid{grid-template-columns:1fr 160px auto}}</style>
      <div><label class="label" for="staffName">Staff name</label><input id="staffName" class="input" placeholder="Ravi Kumar"></div>
-     <div><label class="label" for="staffPin">Their PIN</label><input id="staffPin" class="input" type="password" inputmode="numeric" placeholder="4–6 digits"></div>
+     <div><label class="label" for="staffPin">Their PIN</label><input id="staffPin" class="input" type="password" inputmode="numeric" placeholder="6 digits"></div>
      <div style="display:flex;align-items:flex-end"><button class="btn" id="addStaff" style="width:100%">Add staff</button></div>
     </div>
     <button class="btn ghost" id="switchUser" style="margin-top:16px">${icon(I.lock,16)} Switch user / lock (PIN) — now ${esc(myName)} (${role})</button>
+   </section>
+   <section class="card" aria-label="Audit log">
+    <div class="sect"><h3>Audit log — who changed what</h3></div>
+    ${(S.audit&&S.audit.length)?`<ul class="list">${[...S.audit].slice(-20).reverse().map(a=>`<li style="display:flex;justify-content:space-between;gap:8px"><span><strong>${esc(a.action)}</strong> <span class="mut">${esc(a.detail||'')}</span><span class="xs mut" style="display:block">${esc(a.actor)} (${esc(a.role)}) · ${new Date(a.ts).toLocaleString('en-IN')}</span></span></li>`).join('')}</ul>`
+      :'<p class="sm mut">No changes logged yet. Edits, deletes, day close/reopen, PIN and staff changes appear here.</p>'}
    </section>
    <section class="card" aria-label="Sample data">
     <div class="sect"><h3>Tutorial sample</h3></div>
@@ -1105,9 +1104,10 @@ function vClose(){
   $('#copyClose').onclick=()=>{markTutorial('dayclose');copyText(summary,'Day-close summary copied — paste it into WhatsApp.');};
   $('#waClose').onclick=()=>markTutorial('dayclose');
   const cd=$('#closeDayBtn');
-  if(cd&&!closedToday)cd.onclick=async()=>{
-    await api('/api/setup',{method:'POST',body:JSON.stringify({mode:'closeDay',date:today})});
-    markTutorial('dayclose');notice='Day closed. Copy the WhatsApp summary to the owner group.';await refresh();};
+  if(cd)cd.onclick=async()=>{
+    if(closedToday&&!confirm('Reopen this locked day? This is recorded in the audit log.'))return;
+    await api('/api/setup',{method:'POST',body:JSON.stringify({mode:closedToday?'reopenDay':'closeDay',date:today})});
+    markTutorial('dayclose');notice=closedToday?'Day reopened (logged).':'Day closed & locked. Copy the WhatsApp summary to the owner group.';await refresh();};
   $('#backupBtn').onclick=async()=>{
     download(new Blob([JSON.stringify(await api('/api/export'),null,2)],{type:'application/json'}),`ultron-backup-${todayKey()}.json`);
     notify('Backup downloaded. Keep it safe — Restore brings everything back.');};
@@ -1127,7 +1127,7 @@ function vClose(){
     notify('Records exported as CSV.');};
   $('#saveBiz').onclick=async()=>{
     const newPin=$('#newPin').value.replace(/\D/g,'');
-    if(newPin&&!/^\d{4,6}$/.test(newPin)){$('#bizError').textContent='New owner PIN must be 4–6 digits.';return;}
+    if(newPin&&!/^\d{6}$/.test(newPin)){$('#bizError').textContent='New owner PIN must be exactly 6 digits, not 123456 or 111111.';return;}
     await api('/api/setup',{method:'POST',body:JSON.stringify({businessName:$('#bizName').value,
       businessType:$('#bizType').value,ownerName:$('#ownerName').value,ownerPin:newPin||undefined})});
     notice='Business settings saved.';await refresh();};
@@ -1135,7 +1135,7 @@ function vClose(){
   $('#addStaff').onclick=async()=>{
     const name=$('#staffName').value.trim(),pin=$('#staffPin').value.replace(/\D/g,'');
     if(!name){notify("Enter the staff member's name.");return;}
-    if(!/^\d{4,6}$/.test(pin)){notify('Staff PIN must be 4–6 digits.');return;}
+    if(!S.business.sample&&!/^\d{6}$/.test(pin)){notify('Staff PIN must be exactly 6 digits, not 123456 or 111111.');return;}
     await api('/api/staff',{method:'POST',body:JSON.stringify({name,pin})});
     notice=`Staff PIN ready for ${name} — entry-only access.`;await refresh();};
   document.querySelectorAll('[data-del-staff]').forEach(b=>b.onclick=async()=>{
@@ -1164,7 +1164,7 @@ function openOnboarding(){
        <div class="row" style="margin-top:6px">${BUSINESS_TYPES.map(b=>`<button class="chip${type===b?' on':''}" data-obtype="${esc(b)}">${esc(b)}</button>`).join('')}</div></div>
       <div class="grid2">
        <div><label class="label" for="obOwner">Owner name</label><input id="obOwner" class="input" placeholder="Your name"></div>
-       <div><label class="label" for="obPin">Owner PIN (4–6 digits)</label><input id="obPin" class="input" type="password" inputmode="numeric" placeholder="••••"></div>
+       <div><label class="label" for="obPin">Owner PIN (6 digits, required)</label><input id="obPin" class="input" type="password" inputmode="numeric" placeholder="••••"></div>
       </div>
       <div><label class="label">Starter items — edit prices/stock, delete rows you don't sell</label>
        <div style="overflow-x:auto"><table class="mini"><tr><th>Item</th><th>Price ₹</th><th>Cost ₹</th><th>Stock</th><th>Unit</th><th></th></tr>
@@ -1178,7 +1178,7 @@ function openOnboarding(){
        </table></div></div>
       <div class="grid2">
        <div><label class="label" for="obStaffName">First staff name (optional)</label><input id="obStaffName" class="input" placeholder="e.g. Arjun"></div>
-       <div><label class="label" for="obStaffPin">Staff PIN</label><input id="obStaffPin" class="input" type="password" inputmode="numeric" placeholder="4–6 digits"></div>
+       <div><label class="label" for="obStaffPin">Staff PIN (6 digits)</label><input id="obStaffPin" class="input" type="password" inputmode="numeric" placeholder="6 digits"></div>
       </div>
       <p class="sm" id="obError" style="font-weight:700;color:var(--bad);margin:0"></p>
       <button class="btn lg" id="obSave">${icon(I.bolt)} Go live — replace sample with my business</button>
@@ -1192,7 +1192,7 @@ function openOnboarding(){
     $('#obSave').onclick=async()=>{
       const name=$('#obName').value.trim(),pin=$('#obPin').value.replace(/\D/g,'');
       if(!name){$('#obError').textContent='Give your business a name.';return;}
-      if(!/^\d{4,6}$/.test(pin)){$('#obError').textContent='Owner PIN must be 4–6 digits.';return;}
+      if(!/^\d{6}$/.test(pin)){$('#obError').textContent='Owner PIN must be exactly 6 digits, not 123456 or 111111.';return;}
       const catByName=Object.fromEntries((STARTER_ITEMS[type]||[]).map(i=>[i[0],i[1]]));
       const items=[...document.querySelectorAll('[data-obrow]')].map(tr=>{
         const g=f=>tr.querySelector(`[data-f="${f}"]`).value;
@@ -1201,7 +1201,7 @@ function openOnboarding(){
           reorder:5,unit:g('unit').trim()||'pc'};}).filter(i=>i.name);
       if(!items.length){$('#obError').textContent='Keep at least one item.';return;}
       const staffName=$('#obStaffName').value.trim(),staffPin=$('#obStaffPin').value.replace(/\D/g,'');
-      const staff=staffName&&/^\d{4,6}$/.test(staffPin)?[{name:staffName,pin:staffPin}]:[];
+      const staff=staffName&&/^\d{6}$/.test(staffPin)?[{name:staffName,pin:staffPin}]:[];
       await api('/api/onboarding',{method:'POST',body:JSON.stringify({businessName:name,businessType:type,
         ownerName:$('#obOwner').value.trim()||'Owner',ownerPin:pin,items,staff})});
       closeModal();tutorial={};localStorage.setItem('ultron-tutorial','{}');
@@ -1226,5 +1226,6 @@ async function loadPublic(){
   render();
 }
 loadPublic();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script>
 </body></html>

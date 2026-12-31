@@ -1,5 +1,9 @@
-// Ultron — Mini-SAP (standalone, zero dependencies, Node >= 18)
-// One deployment = one business. Data lives in a single JSON file (DATA_FILE).
+// Ultron — Mini-SAP (standalone, Node >= 18)
+// One deployment = one business. Data safety order: hosted Postgres when
+// DATABASE_URL is set (table ultron_state, one JSONB row); otherwise a JSON
+// file (DATA_FILE) with atomic writes, a .bak copy, daily snapshots in
+// backups/, and corrupt-file protection (a file that fails to load is NEVER
+// overwritten — the app runs on a sibling .recovered.json and flags it).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,9 +17,23 @@ const INDEX = path.join(__dirname, 'public', 'index.html');
 
 const sha = (s) => crypto.createHash('sha256').update('ultron:' + s).digest('hex');
 const id = () => crypto.randomUUID();
-const todayStr = (d = new Date()) => d.toISOString().slice(0, 10);
+const TZ = process.env.BUSINESS_TZ || 'Asia/Kolkata';
+const todayStr = (d = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
 const addDays = (dateStr, n) => { const d = new Date(dateStr + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return todayStr(d); };
 const money = (n) => Math.round(Number(n) || 0);
+// PINs: scrypt+salt for real shops; legacy sha256 only to verify old/demo PINs.
+const hashPin = (pin) => { const salt = crypto.randomBytes(16).toString('hex');
+  return 'scrypt$' + salt + '$' + crypto.scryptSync(String(pin), salt, 32).toString('hex'); };
+function verifyPin(pin, stored) {
+  if (!stored) return false;
+  if (stored.startsWith('scrypt$')) { const [, salt, h] = stored.split('$');
+    const got = crypto.scryptSync(String(pin), salt, 32);
+    return crypto.timingSafeEqual(got, Buffer.from(h, 'hex')); }
+  return sha(String(pin)) === stored; // legacy / demo sample
+}
+const WEAK_PINS = new Set(['123456','654321','111111','222222','333333','444444','555555','666666','777777','888888','999999','000000','121212','123123','112233','102030']);
+const validRealPin = (pin) => /^\d{6}$/.test(String(pin || '')) && !WEAK_PINS.has(String(pin));
+const PIN_ERR = 'PIN must be exactly 6 digits and not a simple sequence (like 123456) or repeat (like 111111).';
 
 // ---------- seed sample business ----------
 // Ported from the Muse Trial Dashboard Pro tutorial sample: same 10 items
@@ -81,31 +99,102 @@ function seed() {
   return {
     business: { name: 'Spice Route Cafe', type: 'Restaurant / Cafe', ownerName: 'Owner', sample: true, trialStart: t, lastDayClose: '' },
     pins: { owner: sha(process.env.OWNER_PIN || '1234'), staff: [{ name: 'Arjun Mehta', pin: sha(process.env.STAFF_PIN_1 || '1111') }, { name: 'Priya Nair', pin: sha(process.env.STAFF_PIN_2 || '2222') }] },
-    items, entries,
+    items, entries, audit: [], closedDays: [],
   };
 }
 
-// ---------- persistence ----------
+// ---------- persistence (1. data safety) ----------
 let state;
-function load() {
-  try { state = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
-  catch { state = seed(); save(); return; }
+let storageMode = process.env.DATABASE_URL ? 'postgres' : 'json';
+let corruptPreserved = null; // path of a data file that failed to load (untouched)
+let activeDataFile = DATA_FILE;
+let pgPool = null, pgSaveQueue = Promise.resolve();
+
+function validState(x) {
+  return x && typeof x === 'object' && x.business && typeof x.business === 'object'
+    && x.pins && typeof x.pins.owner === 'string' && Array.isArray(x.pins.staff)
+    && Array.isArray(x.items) && Array.isArray(x.entries);
+}
+function normalise() {
+  if (!Array.isArray(state.audit)) state.audit = [];
+  if (!Array.isArray(state.closedDays)) state.closedDays = state.business.lastDayClose ? [state.business.lastDayClose] : [];
+}
+function dailySnapshot() {
+  // One snapshot per day beside the data file; keep last 14. Best-effort.
+  try {
+    const dir = path.join(path.dirname(activeDataFile), 'backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, `ultron-${todayStr()}.json`);
+    if (!fs.existsSync(f)) fs.writeFileSync(f, JSON.stringify(state, null, 2));
+    const old = fs.readdirSync(dir).filter(n => n.startsWith('ultron-')).sort();
+    for (const n of old.slice(0, Math.max(0, old.length - 14))) fs.unlinkSync(path.join(dir, n));
+  } catch (e) { console.error('daily snapshot failed:', e.message); }
+}
+async function save() {
+  normalise();
+  if (storageMode === 'postgres') {
+    const snapshot = JSON.stringify(state);
+    pgSaveQueue = pgSaveQueue.then(() => pgPool.query(
+      'INSERT INTO ultron_state(id,data,updated_at) VALUES(1,$1::jsonb,now()) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data, updated_at=now()',
+      [snapshot]));
+    await pgSaveQueue;
+    return;
+  }
+  fs.mkdirSync(path.dirname(activeDataFile), { recursive: true });
+  // Keep the previous good file as .bak before replacing it.
+  try { if (fs.existsSync(activeDataFile)) fs.copyFileSync(activeDataFile, activeDataFile + '.bak'); } catch {}
+  const tmp = activeDataFile + '.tmp';
+  const fd = fs.openSync(tmp, 'w');
+  fs.writeSync(fd, JSON.stringify(state, null, 2)); fs.fsyncSync(fd); fs.closeSync(fd);
+  fs.renameSync(tmp, activeDataFile);
+  dailySnapshot();
+}
+async function load() {
+  if (storageMode === 'postgres') {
+    const { default: pg } = await import('pg');
+    pgPool = new pg.Pool({ connectionString: process.env.DATABASE_URL,
+      ssl: /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? false : { rejectUnauthorized: false } });
+    await pgPool.query('CREATE TABLE IF NOT EXISTS ultron_state(id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
+    const r = await pgPool.query('SELECT data FROM ultron_state WHERE id=1');
+    if (r.rows.length && validState(r.rows[0].data)) state = r.rows[0].data;
+    else { state = seed(); normalise(); await save(); return; }
+  } else if (fs.existsSync(DATA_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      if (!validState(parsed)) throw new Error('invalid state shape');
+      state = parsed;
+    } catch (e) {
+      // NEVER overwrite a file that fails to load. Preserve it untouched,
+      // run on a sibling recovered file, and surface the flag in /api/public.
+      corruptPreserved = DATA_FILE;
+      activeDataFile = DATA_FILE + '.recovered.json';
+      console.error(`DATA FILE FAILED TO LOAD (${e.message}). Preserved untouched at ${DATA_FILE}; running on ${activeDataFile}. Restore from backups/ or .bak.`);
+      if (fs.existsSync(activeDataFile)) {
+        try { const p2 = JSON.parse(fs.readFileSync(activeDataFile, 'utf8')); if (validState(p2)) state = p2; } catch {}
+      }
+      if (!state) { state = seed(); normalise(); await save(); return; }
+    }
+  } else { state = seed(); normalise(); await save(); return; }
+  normalise();
   // Old simplified sample (no units / old menu) -> ported Muse sample.
   // Only the labelled tutorial sample is replaced; real data is never touched.
   if (state.business?.sample && !state.items?.some(i => i.unit)) {
     const pins = state.pins;
-    state = seed();
+    state = seed(); normalise();
     if (pins) state.pins = pins;
-    save();
+    await save();
   }
+  if (storageMode === 'json') dailySnapshot();
 }
-function save() {
-  fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-  const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
-  fs.renameSync(tmp, DATA_FILE);
+
+// ---------- audit + day lock (4. trust) ----------
+function audit(who, action, detail) {
+  normalise();
+  state.audit.push({ id: id(), ts: Date.now(), date: todayStr(), actor: who?.name || 'system',
+    role: who?.role || 'system', action, detail: String(detail || '').slice(0, 300) });
+  if (state.audit.length > 5000) state.audit = state.audit.slice(-5000);
 }
-load();
+const isClosed = (date) => (state.closedDays || []).includes(date);
 
 // ---------- analytics ----------
 const salesOn = (date) => state.entries.filter(e => e.type === 'sale' && e.date === date);
@@ -153,18 +242,62 @@ function publicProof() {
     counterfactualSales: leak ? sales - leak.change : sales };
 }
 
+// ---------- WhatsApp day summary (6. owner value) ----------
+function daySummaryText(date = refDate()) {
+  const rows = state.entries.filter(e => e.date === date);
+  const sr = rows.filter(e => e.type === 'sale');
+  const sales = money(sum(sr, e => e.amount)), cogs = money(sum(sr, e => e.costAmount));
+  const expenses = money(sum(rows.filter(e => e.type === 'expense'), e => e.amount));
+  const profit = sales - cogs - expenses;
+  const bills = new Set(sr.map(e => e.billId || e.id)).size;
+  const pay = {}; for (const e of sr) pay[e.payment || '—'] = (pay[e.payment || '—'] || 0) + e.amount;
+  const yRows = state.entries.filter(e => e.date === addDays(date, -1) && e.type === 'sale');
+  const ySales = money(sum(yRows, e => e.amount));
+  const pct = ySales ? ` (${sales >= ySales ? '+' : ''}${((sales - ySales) / ySales * 100).toFixed(1)}% vs yesterday)` : '';
+  const byItem = {}; for (const e of sr) byItem[e.itemName] = (byItem[e.itemName] || 0) + e.amount;
+  const top = Object.entries(byItem).sort((a, b) => b[1] - a[1])[0];
+  const low = state.items.filter(i => i.stock <= i.reorder)
+    .map(i => ({ i, buy: Math.max(1, Math.ceil(i.reorder * 2 - i.stock)) }));
+  const inr = (n) => '₹' + Math.round(n).toLocaleString('en-IN');
+  const lines = [`⚡ *Ultron Day-Close — ${state.business.name}*${state.business.sample ? ' (sample)' : ''}`,
+    date + (isClosed(date) ? ' · day closed & locked' : ''),
+    `Sales: *${inr(sales)}*${pct} · ${bills} bills · avg ${inr(bills ? sales / bills : 0)}`,
+    Object.entries(pay).map(([k, v]) => `${k} ${inr(v)}`).join(' · ') || 'No sales yet',
+    `Expenses: ${inr(expenses)} · Item cost: ${inr(cogs)}`,
+    `*Profit: ${inr(profit)}*`];
+  if (top) lines.push(`Top seller: ${top[0]} (${inr(top[1])})`);
+  lines.push(low.length
+    ? `🛒 Restock: ${low.map(({ i, buy }) => `${i.name} (${i.stock} left, buy ~${buy} ${i.unit || 'pc'})`).join(', ')}`
+    : '✅ Stock healthy — nothing below reorder level.');
+  lines.push('— Sent from Ultron Mini-SAP');
+  return lines.join('\n');
+}
+
 // ---------- auth ----------
 const sessions = new Map(); // token -> {role,name,exp}
+const loginGate = new Map(); // ip -> {fails, lockedUntil} (2. lock after 5 wrong)
 function auth(req) {
   const token = (req.headers.authorization || '').replace(/^Bearer /, '');
   const s = sessions.get(token);
   if (!s || s.exp < Date.now()) return null;
   return s;
 }
-function publicState(role) {
-  const items = state.items.map(i => role === 'owner' ? i : { ...i, cost: undefined });
-  const entries = state.entries.map(e => role === 'owner' ? e : { ...e, costAmount: undefined });
-  return { business: state.business, items, entries, staffNames: state.pins.staff.map(s => s.name), refDate: refDate() };
+function publicState(who) {
+  // 3. Staff access: item list (no cost) + ONLY their own entries for today.
+  if (who.role !== 'owner') {
+    const t = todayStr();
+    return { business: { name: state.business.name, type: state.business.type, sample: state.business.sample, lastDayClose: state.business.lastDayClose },
+      items: state.items.map(i => ({ ...i, cost: undefined })),
+      entries: state.entries.filter(e => e.staff === who.name && e.date === t)
+        .map(e => ({ ...e, costAmount: undefined })),
+      staffNames: [who.name], refDate: t, closedDays: state.closedDays,
+      mustChangePin: !!who.mustChangePin };
+  }
+  return { business: state.business, items: state.items, entries: state.entries,
+    staffNames: state.pins.staff.map(s => s.name), refDate: refDate(),
+    closedDays: state.closedDays, audit: state.audit.slice(-200),
+    daySummary: daySummaryText(), storage: storageMode,
+    corruptPreserved: !!corruptPreserved, mustChangePin: !!who.mustChangePin };
 }
 
 // ---------- http ----------
@@ -186,15 +319,36 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(fs.readFileSync(INDEX));
     }
+    if (req.method === 'GET' && url.pathname === '/sw.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return res.end(fs.readFileSync(path.join(__dirname, 'public', 'sw.js')));
+    }
+    if (req.method === 'GET' && url.pathname === '/manifest.webmanifest') {
+      res.writeHead(200, { 'Content-Type': 'application/manifest+json' });
+      return res.end(JSON.stringify({ name: 'Ultron Mini-SAP', short_name: 'Ultron', start_url: '/', display: 'standalone', background_color: '#f5f6f8', theme_color: '#2563eb', icons: [] }));
+    }
     if (req.method === 'GET' && url.pathname === '/api/public')
-      return send(res, 200, { business: state.business, proof: publicProof() });
+      return send(res, 200, { business: state.business, proof: publicProof(), storage: storageMode, corruptPreserved: !!corruptPreserved });
     if (req.method === 'POST' && url.pathname === '/api/login') {
+      const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
+      const gate = loginGate.get(ip);
+      if (gate && gate.lockedUntil > Date.now())
+        return send(res, 429, { error: `Too many wrong PINs. Locked — try again in ${Math.ceil((gate.lockedUntil - Date.now()) / 60000)} min.` });
       const { pin } = await body(req);
-      const h = sha(String(pin || ''));
       let who = null;
-      if (h === state.pins.owner) who = { role: 'owner', name: 'owner' };
-      else { const s = state.pins.staff.find(s => s.pin === h); if (s) who = { role: 'staff', name: s.name }; }
-      if (!who) return send(res, 401, { error: 'Wrong PIN' });
+      if (verifyPin(pin, state.pins.owner)) who = { role: 'owner', name: state.business.ownerName || 'Owner' };
+      else { const s = state.pins.staff.find(s => verifyPin(pin, s.pin)); if (s) who = { role: 'staff', name: s.name }; }
+      if (!who) {
+        const g = gate && gate.lockedUntil > 0 && gate.lockedUntil <= Date.now() ? { fails: 0, lockedUntil: 0 } : (gate || { fails: 0, lockedUntil: 0 });
+        g.fails += 1;
+        if (g.fails >= 5) { g.lockedUntil = Date.now() + 15 * 60000; g.fails = 0; audit(null, 'login.locked', `5 wrong PINs from ${ip} — locked 15 min`); await save(); }
+        loginGate.set(ip, g);
+        return send(res, g.lockedUntil > Date.now() ? 429 : 401,
+          { error: g.lockedUntil > Date.now() ? 'Too many wrong PINs. Locked for 15 minutes.' : 'Wrong PIN' });
+      }
+      loginGate.delete(ip);
+      // Real shop still on a short/legacy PIN -> force a 6-digit change.
+      who.mustChangePin = !state.business.sample && !validRealPin(pin);
       const token = crypto.randomBytes(24).toString('hex');
       sessions.set(token, { ...who, exp: Date.now() + 12 * 3600e3 });
       return send(res, 200, { token, ...who });
@@ -203,35 +357,57 @@ const server = http.createServer(async (req, res) => {
     if (!who) return send(res, 401, { error: 'Login required' });
     const ownerOnly = () => who.role === 'owner' || (send(res, 403, { error: 'Owner only' }), false);
 
-    if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, publicState(who.role));
+    if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, publicState(who));
     if (req.method === 'GET' && url.pathname === '/api/autopsy') { if (!ownerOnly()) return; return send(res, 200, autopsy()); }
     if (req.method === 'GET' && url.pathname === '/api/export') {
       if (!ownerOnly()) return;
-      return send(res, 200, { business: state.business, items: state.items, entries: state.entries });
+      return send(res, 200, { business: state.business, items: state.items, entries: state.entries,
+        audit: state.audit, closedDays: state.closedDays, exportedAt: new Date().toISOString() });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/audit') {
+      if (!ownerOnly()) return;
+      return send(res, 200, { audit: state.audit.slice(-500) });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/day-summary') {
+      if (!ownerOnly()) return;
+      const d = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('date') || '') ? url.searchParams.get('date') : refDate();
+      return send(res, 200, { date: d, text: daySummaryText(d) });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/entries') {
       const b = await body(req);
       if (b.clientId && state.entries.some(e => e.clientId === b.clientId || e.billId === b.clientId))
         return send(res, 200, { saved: 0, duplicates: 1 });
-      const date = b.date || todayStr(), billId = b.clientId || id(), made = [];
+      // 3. Server sets the date. Offline bills keep their original date only
+      // within a 3-day window (clientTs from the queue); future dates rejected.
+      const t = todayStr();
+      let date = t;
+      const clientDate = typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date) ? b.date : null;
+      if (clientDate && clientDate < t && clientDate >= addDays(t, -3) && (b.offline || b.clientTs)) date = clientDate;
+      if (isClosed(date)) return send(res, 409, { error: `Day ${date} is closed and locked. Owner can reopen it in Day-Close.` });
+      const billId = b.clientId || id(), made = [];
+      const PAYMENTS = ['UPI', 'Cash', 'Card'];
+      if (b.payment && !PAYMENTS.includes(b.payment)) return send(res, 400, { error: 'Payment must be UPI, Cash or Card' });
+      const validQty = (q) => Number.isFinite(Number(q)) && Number(q) > 0 && Number(q) <= 10000;
       if (b.kind === 'sale') {
         for (const line of b.lines || []) {
           const item = state.items.find(i => i.id === line.itemId);
-          if (!item || !(line.qty > 0)) continue;
+          if (!item || !validQty(line.qty)) return send(res, 400, { error: 'Every bill line needs an item and quantity above 0' });
           item.stock -= line.qty;
-          made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'sale', itemId: item.id, itemName: item.name, category: item.category, qty: line.qty, amount: money(item.price * line.qty), costAmount: money(item.cost * line.qty), payment: b.payment || 'UPI', outlet: b.outlet || 'Main', channel: b.channel || 'Dine-in', staff: who.name, note: b.note || '' });
+          made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'sale', itemId: item.id, itemName: item.name, category: item.category, qty: line.qty, amount: money(item.price * line.qty), costAmount: money(item.cost * line.qty), payment: b.payment || 'UPI', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: b.channel || 'Dine-in', staff: who.name, note: b.note || '' });
         }
       } else if (b.kind === 'expense') {
-        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'expense', itemName: String(b.name || '').slice(0, 80), category: String(b.category || b.name || 'Expense').slice(0, 60), qty: 0, amount: money(b.amount), costAmount: 0, payment: b.payment || 'Cash', outlet: b.outlet || 'Main', channel: '', staff: who.name, note: b.note || '' });
+        if (!Number.isFinite(Number(b.amount)) || Number(b.amount) <= 0 || Number(b.amount) > 10000000)
+          return send(res, 400, { error: 'Expense amount must be above ₹0' });
+        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'expense', itemName: String(b.name || '').slice(0, 80), category: String(b.category || b.name || 'Expense').slice(0, 60), qty: 0, amount: money(b.amount), costAmount: 0, payment: b.payment || 'Cash', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: '', staff: who.name, note: b.note || '' });
       } else if (b.kind === 'stock_in' || b.kind === 'stock_out') {
         const item = state.items.find(i => i.id === b.itemId);
-        if (!item || !(b.qty > 0)) return send(res, 400, { error: 'Pick item and quantity' });
+        if (!item || !validQty(b.qty)) return send(res, 400, { error: 'Pick item and quantity above 0' });
         item.stock += b.kind === 'stock_in' ? b.qty : -b.qty;
-        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: b.kind, itemId: item.id, itemName: item.name, category: item.category, qty: b.qty, amount: money(item.cost * b.qty), costAmount: money(item.cost * b.qty), payment: '', outlet: b.outlet || 'Main', channel: '', staff: who.name, note: b.note || '' });
+        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: b.kind, itemId: item.id, itemName: item.name, category: item.category, qty: b.qty, amount: money(item.cost * b.qty), costAmount: money(item.cost * b.qty), payment: '', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: '', staff: who.name, note: b.note || '' });
       } else return send(res, 400, { error: 'Unknown kind' });
       if (!made.length) return send(res, 400, { error: 'Nothing to save' });
-      state.entries.push(...made); save();
+      state.entries.push(...made); audit(who, 'entry.create', `${b.kind} ${date} ₹${money(sum(made, e => e.amount))} (${made.length} lines)`); await save();
       return send(res, 200, { saved: made.length, duplicates: 0, total: money(sum(made, e => e.amount)) });
     }
 
@@ -239,25 +415,32 @@ const server = http.createServer(async (req, res) => {
       if (!ownerOnly()) return;
       const { rows } = await body(req);
       let saved = 0, duplicates = 0;
+      let skippedInvalid = 0;
       for (const r of rows || []) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(r.date || '') || r.date > todayStr() || isClosed(r.date)
+          || !(Number(r.qty) > 0) || !(Number(r.amount) > 0)) { skippedInvalid++; continue; }
         const key = sha([r.date, r.outlet, r.itemName, r.channel, r.qty, r.amount].join('|'));
         if (state.entries.some(e => e.clientId === key)) { duplicates++; continue; }
         const item = state.items.find(i => i.name.toLowerCase() === String(r.itemName).toLowerCase());
         state.entries.push({ id: id(), clientId: key, billId: key, date: r.date, ts: Date.now(), type: 'sale', itemId: item?.id || null, itemName: String(r.itemName).slice(0, 80), category: item?.category || r.category || 'Imported', qty: Number(r.qty) || 1, amount: money(r.amount), costAmount: item ? money(item.cost * (Number(r.qty) || 1)) : 0, payment: r.payment || 'UPI', outlet: r.outlet || 'Main', channel: r.channel || 'Imported', staff: who.name, note: 'import' });
         saved++;
       }
-      save();
-      return send(res, 200, { saved, duplicates });
+      audit(who, 'entry.import', `${saved} saved, ${duplicates} duplicates, ${skippedInvalid} skipped invalid/closed`);
+      await save();
+      return send(res, 200, { saved, duplicates, skippedInvalid });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/items') {
       if (!ownerOnly()) return;
       const b = await body(req);
+      if ([b.price, b.cost, b.stock, b.reorder].some(v => v !== undefined && (!Number.isFinite(Number(v)) || Number(v) < 0)))
+        return send(res, 400, { error: 'Price, cost, stock and reorder cannot be negative' });
       const item = { id: b.id || id(), name: String(b.name || '').slice(0, 80), category: String(b.category || 'General').slice(0, 40), price: money(b.price), cost: money(b.cost), stock: Number(b.stock) || 0, reorder: Number(b.reorder) || 0, unit: String(b.unit || 'pc').slice(0, 20) };
       if (!item.name) return send(res, 400, { error: 'Item name required' });
       const ix = state.items.findIndex(i => i.id === item.id);
+      audit(who, ix >= 0 ? 'item.edit' : 'item.create', item.name);
       if (ix >= 0) state.items[ix] = item; else state.items.push(item);
-      save(); return send(res, 200, { item });
+      await save(); return send(res, 200, { item });
     }
 
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/entries/')) {
@@ -265,33 +448,64 @@ const server = http.createServer(async (req, res) => {
       const eid = decodeURIComponent(url.pathname.slice('/api/entries/'.length));
       const e = state.entries.find(x => x.id === eid);
       if (!e) return send(res, 404, { error: 'Not found' });
+      if (isClosed(e.date)) return send(res, 409, { error: `Day ${e.date} is closed and locked.` });
+      audit(who, 'entry.delete', `${e.type} ${e.itemName || e.category} ${e.date} ₹${e.amount}`);
       const item = state.items.find(i => i.id === e.itemId);
       if (item && e.type === 'sale' && e.note !== 'import') item.stock += e.qty;
       if (item && e.type === 'stock_in') item.stock -= e.qty;
       if (item && e.type === 'stock_out') item.stock += e.qty;
-      state.entries = state.entries.filter(x => x.id !== eid); save();
+      state.entries = state.entries.filter(x => x.id !== eid); await save();
       return send(res, 200, { deleted: 1 });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/setup') {
       if (!ownerOnly()) return;
       const b = await body(req);
-      if (b.mode === 'resetSample') { state = seed(); save(); return send(res, 200, { ok: true }); }
-      if (b.mode === 'real') { state.entries = []; state.business.sample = false; }
+      if (b.mode === 'resetSample') { state = seed(); normalise(); audit(who, 'setup.resetSample', ''); await save(); return send(res, 200, { ok: true }); }
+      if (b.ownerPin !== undefined && b.ownerPin !== '' && !state.business.sample && !validRealPin(b.ownerPin))
+        return send(res, 400, { error: PIN_ERR });
+      if (b.mode === 'real') {
+        // 2. Demo separate from real: going real forces a fresh 6-digit owner
+        // PIN and clears sample staff PINs unless new 6-digit ones are given.
+        if (!validRealPin(b.ownerPin)) return send(res, 400, { error: 'Set a new owner PIN to go real. ' + PIN_ERR });
+        state.entries = []; state.business.sample = false; state.closedDays = [];
+        state.pins.staff = Array.isArray(b.staff) ? b.staff.filter(s2 => s2.name && validRealPin(s2.pin))
+          .map(s2 => ({ name: String(s2.name).slice(0, 40), pin: hashPin(s2.pin) })) : [];
+      }
       if (b.businessName) state.business.name = String(b.businessName).slice(0, 80);
       if (b.businessType) state.business.type = String(b.businessType).slice(0, 60);
       if (b.ownerName) state.business.ownerName = String(b.ownerName).slice(0, 60);
-      if (b.mode === 'closeDay') state.business.lastDayClose = b.date || todayStr();
-      if (b.ownerPin) state.pins.owner = sha(String(b.ownerPin));
-      if (Array.isArray(b.staff)) state.pins.staff = b.staff.filter(s => s.name && s.pin).map(s => ({ name: String(s.name).slice(0, 40), pin: sha(String(s.pin)) }));
-      save(); return send(res, 200, { ok: true });
+      if (b.mode === 'closeDay') {
+        const d = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : todayStr();
+        if (!isClosed(d)) state.closedDays.push(d);
+        state.business.lastDayClose = d;
+        audit(who, 'day.close', d);
+      }
+      if (b.mode === 'reopenDay') {
+        const d = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : todayStr();
+        state.closedDays = state.closedDays.filter(x => x !== d);
+        if (state.business.lastDayClose === d) state.business.lastDayClose = state.closedDays[state.closedDays.length - 1] || '';
+        audit(who, 'day.reopen', d);
+      }
+      if (b.ownerPin) { state.pins.owner = state.business.sample && !validRealPin(b.ownerPin) ? sha(String(b.ownerPin)) : hashPin(b.ownerPin); who.mustChangePin = false; audit(who, 'pin.owner.change', ''); }
+      if (Array.isArray(b.staff) && b.mode !== 'real') {
+        if (!state.business.sample && b.staff.some(s2 => s2.name && !validRealPin(s2.pin)))
+          return send(res, 400, { error: 'Staff ' + PIN_ERR });
+        state.pins.staff = b.staff.filter(s2 => s2.name && s2.pin).map(s2 => ({ name: String(s2.name).slice(0, 40), pin: hashPin(s2.pin) }));
+      }
+      audit(who, 'setup.update', b.mode || 'settings');
+      await save(); return send(res, 200, { ok: true, closedDays: state.closedDays });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/restore') {
       if (!ownerOnly()) return;
       const b = await body(req);
       if (!b.business || !Array.isArray(b.items) || !Array.isArray(b.entries)) return send(res, 400, { error: 'Invalid backup file' });
-      state.business = b.business; state.items = b.items; state.entries = b.entries; save();
+      state.business = b.business; state.items = b.items; state.entries = b.entries;
+      if (Array.isArray(b.closedDays)) state.closedDays = b.closedDays;
+      if (Array.isArray(b.audit)) state.audit = b.audit;
+      audit(who, 'backup.restore', `${b.entries.length} entries`);
+      await save();
       return send(res, 200, { ok: true });
     }
 
@@ -300,38 +514,46 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       if (!b.businessName || !Array.isArray(b.items) || !b.items.length)
         return send(res, 400, { error: 'Business name and at least one item required' });
+      if (!validRealPin(b.ownerPin)) return send(res, 400, { error: 'Owner ' + PIN_ERR });
+      if (Array.isArray(b.staff) && b.staff.some(s2 => s2.name && !validRealPin(s2.pin)))
+        return send(res, 400, { error: 'Staff ' + PIN_ERR });
       state.business = { name: String(b.businessName).slice(0, 80), type: String(b.businessType || 'Other').slice(0, 60),
         ownerName: String(b.ownerName || 'Owner').slice(0, 60), sample: false, trialStart: todayStr(), lastDayClose: '' };
       state.items = b.items.slice(0, 200).map(i => ({ id: id(), name: String(i.name || '').slice(0, 80),
         category: String(i.category || 'General').slice(0, 40), price: money(i.price), cost: money(i.cost),
-        stock: Number(i.stock) || 0, reorder: Number(i.reorder) || 0, unit: String(i.unit || 'pc').slice(0, 20) }))
+        stock: Math.max(0, Number(i.stock) || 0), reorder: Math.max(0, Number(i.reorder) || 0), unit: String(i.unit || 'pc').slice(0, 20) }))
         .filter(i => i.name);
-      state.entries = [];
-      if (b.ownerPin) state.pins.owner = sha(String(b.ownerPin));
-      if (Array.isArray(b.staff)) state.pins.staff = b.staff.filter(s2 => s2.name && s2.pin)
-        .map(s2 => ({ name: String(s2.name).slice(0, 40), pin: sha(String(s2.pin)) }));
-      save(); return send(res, 200, { ok: true });
+      state.entries = []; state.closedDays = []; state.audit = [];
+      state.pins.owner = hashPin(b.ownerPin);
+      state.pins.staff = Array.isArray(b.staff) ? b.staff.filter(s2 => s2.name && validRealPin(s2.pin))
+        .map(s2 => ({ name: String(s2.name).slice(0, 40), pin: hashPin(s2.pin) })) : [];
+      audit(who, 'setup.onboarding', state.business.name);
+      await save(); return send(res, 200, { ok: true });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/staff') {
       if (!ownerOnly()) return;
       const b = await body(req);
-      if (!b.name || !/^\d{4,6}$/.test(String(b.pin || ''))) return send(res, 400, { error: 'Staff name and 4-6 digit PIN required' });
+      if (!b.name || (state.business.sample ? !/^\d{4,6}$/.test(String(b.pin || '')) : !validRealPin(b.pin)))
+        return send(res, 400, { error: state.business.sample ? 'Staff name and PIN required' : 'Staff ' + PIN_ERR });
       state.pins.staff = state.pins.staff.filter(s2 => s2.name !== String(b.name).slice(0, 40));
-      state.pins.staff.push({ name: String(b.name).slice(0, 40), pin: sha(String(b.pin)) });
-      save(); return send(res, 200, { ok: true });
+      state.pins.staff.push({ name: String(b.name).slice(0, 40), pin: hashPin(b.pin) });
+      audit(who, 'staff.add', String(b.name).slice(0, 40));
+      await save(); return send(res, 200, { ok: true });
     }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/staff/')) {
       if (!ownerOnly()) return;
       const name = decodeURIComponent(url.pathname.slice('/api/staff/'.length));
       state.pins.staff = state.pins.staff.filter(s2 => s2.name !== name);
-      save(); return send(res, 200, { ok: true });
+      audit(who, 'staff.remove', name);
+      await save(); return send(res, 200, { ok: true });
     }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/items/')) {
       if (!ownerOnly()) return;
       const iid = decodeURIComponent(url.pathname.slice('/api/items/'.length));
+      audit(who, 'item.delete', state.items.find(i => i.id === iid)?.name || iid);
       state.items = state.items.filter(i => i.id !== iid);
-      save(); return send(res, 200, { deleted: 1 });
+      await save(); return send(res, 200, { deleted: 1 });
     }
     if ((req.method === 'PUT' || req.method === 'PATCH') && url.pathname.startsWith('/api/entries/')) {
       if (!ownerOnly()) return;
@@ -339,6 +561,12 @@ const server = http.createServer(async (req, res) => {
       const e = state.entries.find(x => x.id === eid);
       if (!e) return send(res, 404, { error: 'Not found' });
       const b = await body(req);
+      if (isClosed(e.date)) return send(res, 409, { error: `Day ${e.date} is closed and locked.` });
+      if (b.qty !== undefined && !(Number(b.qty) > 0)) return send(res, 400, { error: 'Quantity must be above 0' });
+      if (b.amount !== undefined && !(Number(b.amount) > 0)) return send(res, 400, { error: 'Amount must be above ₹0' });
+      if (b.date && (!/^\d{4}-\d{2}-\d{2}$/.test(b.date) || b.date > todayStr() || isClosed(b.date)))
+        return send(res, 400, { error: 'Date cannot be future or a closed day' });
+      audit(who, 'entry.edit', `${e.type} ${e.itemName || e.category} ${e.date} ₹${e.amount} -> qty ${b.qty ?? e.qty} ₹${b.amount ?? e.amount}`);
       const item = state.items.find(i => i.id === e.itemId);
       const oldQty = e.qty;
       if (b.qty !== undefined && e.type !== 'expense') e.qty = Number(b.qty) || 0;
@@ -354,10 +582,12 @@ const server = http.createServer(async (req, res) => {
       if (b.date) e.date = String(b.date).slice(0, 10);
       if (b.outlet !== undefined) e.outlet = String(b.outlet).slice(0, 60);
       if (b.channel !== undefined) e.channel = String(b.channel).slice(0, 40);
-      save(); return send(res, 200, { ok: true, entry: e });
+      await save(); return send(res, 200, { ok: true, entry: e });
     }
 
     return send(res, 404, { error: 'Not found' });
   } catch (err) { return send(res, 500, { error: String(err.message || err) }); }
 });
-server.listen(PORT, () => console.log(`Ultron Mini-SAP live on http://localhost:${PORT}  (data: ${DATA_FILE})`));
+load().then(() => server.listen(PORT, () =>
+  console.log(`Ultron Mini-SAP live on http://localhost:${PORT}  (storage: ${storageMode}${storageMode === 'json' ? ', data: ' + activeDataFile : ''})`)))
+  .catch(err => { console.error('FATAL load failed:', err); process.exit(1); });
