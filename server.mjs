@@ -1,9 +1,10 @@
 // Ultron — Mini-SAP (standalone, Node >= 18)
 // One deployment = one business. Data safety order: hosted Postgres when
 // DATABASE_URL is set (table ultron_state, one JSONB row); otherwise a JSON
-// file (DATA_FILE) with atomic writes, a .bak copy, daily snapshots in
-// backups/, and corrupt-file protection (a file that fails to load is NEVER
-// overwritten — the app runs on a sibling .recovered.json and flags it).
+// file (DATA_FILE) with atomic writes, a .bak copy and daily snapshots in
+// backups/. FAIL CLOSED: data that exists but fails to load/validate is
+// never overwritten and never replaced with sample data — the server shows
+// a maintenance page (503) and no login is possible until it is restored.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -104,9 +105,9 @@ function seed() {
 }
 
 // ---------- persistence (1. data safety) ----------
-let state;
+let state = null;
 let storageMode = process.env.DATABASE_URL ? 'postgres' : 'json';
-let corruptPreserved = null; // path of a data file that failed to load (untouched)
+let maintenance = null; // {reason} when existing data failed to load: fail closed
 let activeDataFile = DATA_FILE;
 let pgPool = null, pgSaveQueue = Promise.resolve();
 
@@ -118,6 +119,10 @@ function validState(x) {
 function normalise() {
   if (!Array.isArray(state.audit)) state.audit = [];
   if (!Array.isArray(state.closedDays)) state.closedDays = state.business.lastDayClose ? [state.business.lastDayClose] : [];
+  // Quantities/money are numbers, never strings: a stored "18" stock plus a
+  // "5" quantity must be 23, not "185". Coerce on load/restore/save.
+  for (const i of state.items) for (const k of ['price', 'cost', 'stock', 'reorder']) i[k] = Number(i[k]) || 0;
+  for (const e of state.entries) for (const k of ['qty', 'amount', 'costAmount']) e[k] = Number(e[k]) || 0;
 }
 function dailySnapshot() {
   // One snapshot per day beside the data file; keep last 14. Best-effort.
@@ -131,6 +136,7 @@ function dailySnapshot() {
   } catch (e) { console.error('daily snapshot failed:', e.message); }
 }
 async function save() {
+  if (maintenance || !state) throw new Error('maintenance: refusing to save over unloadable data');
   normalise();
   if (storageMode === 'postgres') {
     const snapshot = JSON.stringify(state);
@@ -156,25 +162,27 @@ async function load() {
       ssl: /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? false : { rejectUnauthorized: false } });
     await pgPool.query('CREATE TABLE IF NOT EXISTS ultron_state(id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
     const r = await pgPool.query('SELECT data FROM ultron_state WHERE id=1');
-    if (r.rows.length && validState(r.rows[0].data)) state = r.rows[0].data;
-    else { state = seed(); normalise(); await save(); return; }
+    if (!r.rows.length) { state = seed(); normalise(); await save(); return; } // first boot only
+    if (!validState(r.rows[0].data)) {
+      // Existing row is damaged: fail closed. Never overwrite it with sample.
+      maintenance = { reason: 'stored data failed validation' };
+      console.error('POSTGRES STATE FAILED VALIDATION. Maintenance mode: no login, no sample fallback, row untouched. Restore from backup, then restart.');
+      return;
+    }
+    state = r.rows[0].data;
   } else if (fs.existsSync(DATA_FILE)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
       if (!validState(parsed)) throw new Error('invalid state shape');
       state = parsed;
     } catch (e) {
-      // NEVER overwrite a file that fails to load. Preserve it untouched,
-      // run on a sibling recovered file, and surface the flag in /api/public.
-      corruptPreserved = DATA_FILE;
-      activeDataFile = DATA_FILE + '.recovered.json';
-      console.error(`DATA FILE FAILED TO LOAD (${e.message}). Preserved untouched at ${DATA_FILE}; running on ${activeDataFile}. Restore from backups/ or .bak.`);
-      if (fs.existsSync(activeDataFile)) {
-        try { const p2 = JSON.parse(fs.readFileSync(activeDataFile, 'utf8')); if (validState(p2)) state = p2; } catch {}
-      }
-      if (!state) { state = seed(); normalise(); await save(); return; }
+      // Damaged data file: fail closed. Preserve it untouched, show a
+      // maintenance page, and never fall back to sample data / demo PINs.
+      maintenance = { reason: 'data file failed to load' };
+      console.error(`DATA FILE FAILED TO LOAD (${e.message}). Maintenance mode: preserved untouched at ${DATA_FILE}; no login, no sample fallback. Restore from backups/ or .bak, then restart.`);
+      return;
     }
-  } else { state = seed(); normalise(); await save(); return; }
+  } else { state = seed(); normalise(); await save(); return; } // first boot only
   normalise();
   // Old simplified sample (no units / old menu) -> ported Muse sample.
   // Only the labelled tutorial sample is replaced; real data is never touched.
@@ -275,21 +283,45 @@ function daySummaryText(date = refDate()) {
 
 // ---------- auth ----------
 const sessions = new Map(); // token -> {role,name,exp}
-const loginGate = new Map(); // ip -> {fails, lockedUntil} (2. lock after 5 wrong)
+const loginGate = new Map(); // ip -> {fails, lockedUntil} (lock after 5 wrong)
+// Overall limit too: rotating/spoofing IPs must not buy unlimited guesses.
+// 20 wrong PINs from anywhere inside 15 min locks ALL logins for 15 min.
+const globalGate = { fails: 0, windowStart: 0, lockedUntil: 0 };
+function clientIp(req) {
+  // The host proxy (Render) APPENDS the real client IP to X-Forwarded-For;
+  // entries before it are client-supplied and spoofable, so trust only the
+  // LAST entry — never the first. No header (direct/local) -> socket IP.
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean);
+  const ip = xff.length ? xff[xff.length - 1] : (req.socket.remoteAddress || 'unknown');
+  return ip.replace(/^::ffff:/, '').slice(0, 64);
+}
 function auth(req) {
   const token = (req.headers.authorization || '').replace(/^Bearer /, '');
   const s = sessions.get(token);
-  if (!s || s.exp < Date.now()) return null;
+  if (!s || s.exp < Date.now()) { sessions.delete(token); return null; }
   return s;
 }
+// Revoke live sessions when credentials change: staff removal, any PIN
+// change, onboarding/reset. A removed/rotated identity must not stay in.
+function revokeSessions(pred) {
+  let n = 0;
+  for (const [token, s] of sessions) if (pred(s)) { sessions.delete(token); n++; }
+  return n;
+}
+const revokeStaff = (name) => revokeSessions(s => s.role === 'staff' && s.name === name);
+const revokeAllSessions = () => { const n = sessions.size; sessions.clear(); return n; };
 function publicState(who) {
   // 3. Staff access: item list (no cost) + ONLY their own entries for today.
   if (who.role !== 'owner') {
     const t = todayStr();
     return { business: { name: state.business.name, type: state.business.type, sample: state.business.sample, lastDayClose: state.business.lastDayClose },
       items: state.items.map(i => ({ ...i, cost: undefined })),
+      // Stock in/out amount = qty x item cost, so staff must not see it
+      // (₹850 for 5 = ₹170/unit cost). Sale/expense amounts are their own.
       entries: state.entries.filter(e => e.staff === who.name && e.date === t)
-        .map(e => ({ ...e, costAmount: undefined })),
+        .map(e => (e.type === 'stock_in' || e.type === 'stock_out')
+          ? { ...e, costAmount: undefined, amount: undefined }
+          : { ...e, costAmount: undefined }),
       staffNames: [who.name], refDate: t, closedDays: state.closedDays,
       mustChangePin: !!who.mustChangePin };
   }
@@ -297,7 +329,7 @@ function publicState(who) {
     staffNames: state.pins.staff.map(s => s.name), refDate: refDate(),
     closedDays: state.closedDays, audit: state.audit.slice(-200),
     daySummary: daySummaryText(), storage: storageMode,
-    corruptPreserved: !!corruptPreserved, mustChangePin: !!who.mustChangePin };
+    mustChangePin: !!who.mustChangePin };
 }
 
 // ---------- http ----------
@@ -315,6 +347,14 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   try {
+    if (maintenance) {
+      // Fail closed: damaged data -> maintenance only. No app shell, no
+      // sample proof, no login (demo PINs must not open the door).
+      if (url.pathname.startsWith('/api/'))
+        return send(res, 503, { error: 'Ultron is down for maintenance. Data could not be loaded safely — restore from backup and restart.', maintenance: true });
+      res.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '3600' });
+      return res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ultron — maintenance</title><main style="font-family:system-ui,sans-serif;max-width:420px;margin:15vh auto;padding:24px;text-align:center"><h1>⚡ Ultron</h1><h2>Down for maintenance</h2><p>Your data could not be loaded safely, so Ultron has stopped instead of guessing. Nothing has been overwritten. Restore from the latest backup, then restart the service.</p></main>');
+    }
     if (req.method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(fs.readFileSync(INDEX));
@@ -328,25 +368,35 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ name: 'Ultron Mini-SAP', short_name: 'Ultron', start_url: '/', display: 'standalone', background_color: '#f5f6f8', theme_color: '#2563eb', icons: [] }));
     }
     if (req.method === 'GET' && url.pathname === '/api/public')
-      return send(res, 200, { business: state.business, proof: publicProof(), storage: storageMode, corruptPreserved: !!corruptPreserved });
+      return send(res, 200, { business: state.business, proof: publicProof(), storage: storageMode });
     if (req.method === 'POST' && url.pathname === '/api/login') {
-      const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
+      const ip = clientIp(req);
+      const now = Date.now();
       const gate = loginGate.get(ip);
-      if (gate && gate.lockedUntil > Date.now())
-        return send(res, 429, { error: `Too many wrong PINs. Locked — try again in ${Math.ceil((gate.lockedUntil - Date.now()) / 60000)} min.` });
+      const lockedUntil = Math.max(gate?.lockedUntil || 0, globalGate.lockedUntil || 0);
+      if (lockedUntil > now)
+        return send(res, 429, { error: `Too many wrong PINs. Locked — try again in ${Math.ceil((lockedUntil - now) / 60000)} min.` });
       const { pin } = await body(req);
       let who = null;
       if (verifyPin(pin, state.pins.owner)) who = { role: 'owner', name: state.business.ownerName || 'Owner' };
       else { const s = state.pins.staff.find(s => verifyPin(pin, s.pin)); if (s) who = { role: 'staff', name: s.name }; }
       if (!who) {
-        const g = gate && gate.lockedUntil > 0 && gate.lockedUntil <= Date.now() ? { fails: 0, lockedUntil: 0 } : (gate || { fails: 0, lockedUntil: 0 });
+        const g = gate && gate.lockedUntil > 0 && gate.lockedUntil <= now ? { fails: 0, lockedUntil: 0 } : (gate || { fails: 0, lockedUntil: 0 });
         g.fails += 1;
-        if (g.fails >= 5) { g.lockedUntil = Date.now() + 15 * 60000; g.fails = 0; audit(null, 'login.locked', `5 wrong PINs from ${ip} — locked 15 min`); await save(); }
+        if (now - globalGate.windowStart > 15 * 60000) { globalGate.fails = 0; globalGate.windowStart = now; }
+        globalGate.fails += 1;
+        let locked = false;
+        if (g.fails >= 5) { g.lockedUntil = now + 15 * 60000; g.fails = 0; locked = true;
+          audit(null, 'login.locked', `5 wrong PINs from ${ip} — locked 15 min`); }
+        if (globalGate.fails >= 20) { globalGate.lockedUntil = now + 15 * 60000; globalGate.fails = 0; globalGate.windowStart = now; locked = true;
+          audit(null, 'login.locked.global', `20 wrong PINs overall — all logins locked 15 min`); }
         loginGate.set(ip, g);
-        return send(res, g.lockedUntil > Date.now() ? 429 : 401,
-          { error: g.lockedUntil > Date.now() ? 'Too many wrong PINs. Locked for 15 minutes.' : 'Wrong PIN' });
+        if (loginGate.size > 10000) for (const [k, v] of loginGate) if (!(v.lockedUntil > now)) loginGate.delete(k);
+        if (locked) await save();
+        return send(res, locked ? 429 : 401,
+          { error: locked ? 'Too many wrong PINs. Locked for 15 minutes.' : 'Wrong PIN' });
       }
-      loginGate.delete(ip);
+      loginGate.delete(ip); // per-IP clears on success; overall window does not
       // Real shop still on a short/legacy PIN -> force a 6-digit change.
       who.mustChangePin = !state.business.sample && !validRealPin(pin);
       const token = crypto.randomBytes(24).toString('hex');
@@ -388,13 +438,17 @@ const server = http.createServer(async (req, res) => {
       const billId = b.clientId || id(), made = [];
       const PAYMENTS = ['UPI', 'Cash', 'Card'];
       if (b.payment && !PAYMENTS.includes(b.payment)) return send(res, 400, { error: 'Payment must be UPI, Cash or Card' });
-      const validQty = (q) => Number.isFinite(Number(q)) && Number(q) > 0 && Number(q) <= 10000;
+      // Quantity may arrive as a string ("5"): always Number() it before
+      // any stock arithmetic or storage, else 18 + "5" concatenates to 185.
+      const validQty = (q) => (typeof q === 'number' || typeof q === 'string')
+        && String(q).trim() !== '' && Number.isFinite(Number(q)) && Number(q) > 0 && Number(q) <= 10000;
       if (b.kind === 'sale') {
-        for (const line of b.lines || []) {
-          const item = state.items.find(i => i.id === line.itemId);
-          if (!item || !validQty(line.qty)) return send(res, 400, { error: 'Every bill line needs an item and quantity above 0' });
-          item.stock -= line.qty;
-          made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'sale', itemId: item.id, itemName: item.name, category: item.category, qty: line.qty, amount: money(item.price * line.qty), costAmount: money(item.cost * line.qty), payment: b.payment || 'UPI', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: b.channel || 'Dine-in', staff: who.name, note: b.note || '' });
+        const lines = (b.lines || []).map(line => ({ item: state.items.find(i => i.id === line.itemId), qty: Number(line.qty) }));
+        if (!lines.length || lines.some(l => !l.item || !validQty(l.qty)))
+          return send(res, 400, { error: 'Every bill line needs an item and quantity above 0' });
+        for (const { item, qty } of lines) {
+          item.stock = Number(item.stock) - qty;
+          made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'sale', itemId: item.id, itemName: item.name, category: item.category, qty, amount: money(item.price * qty), costAmount: money(item.cost * qty), payment: b.payment || 'UPI', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: b.channel || 'Dine-in', staff: who.name, note: b.note || '' });
         }
       } else if (b.kind === 'expense') {
         if (!Number.isFinite(Number(b.amount)) || Number(b.amount) <= 0 || Number(b.amount) > 10000000)
@@ -402,13 +456,16 @@ const server = http.createServer(async (req, res) => {
         made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: 'expense', itemName: String(b.name || '').slice(0, 80), category: String(b.category || b.name || 'Expense').slice(0, 60), qty: 0, amount: money(b.amount), costAmount: 0, payment: b.payment || 'Cash', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: '', staff: who.name, note: b.note || '' });
       } else if (b.kind === 'stock_in' || b.kind === 'stock_out') {
         const item = state.items.find(i => i.id === b.itemId);
+        const qty = Number(b.qty);
         if (!item || !validQty(b.qty)) return send(res, 400, { error: 'Pick item and quantity above 0' });
-        item.stock += b.kind === 'stock_in' ? b.qty : -b.qty;
-        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: b.kind, itemId: item.id, itemName: item.name, category: item.category, qty: b.qty, amount: money(item.cost * b.qty), costAmount: money(item.cost * b.qty), payment: '', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: '', staff: who.name, note: b.note || '' });
+        item.stock = Number(item.stock) + (b.kind === 'stock_in' ? qty : -qty);
+        made.push({ id: id(), clientId: id(), billId, date, ts: Date.now(), type: b.kind, itemId: item.id, itemName: item.name, category: item.category, qty, amount: money(item.cost * qty), costAmount: money(item.cost * qty), payment: '', outlet: String(b.outlet || state.business.name).slice(0, 60), channel: '', staff: who.name, note: b.note || '' });
       } else return send(res, 400, { error: 'Unknown kind' });
       if (!made.length) return send(res, 400, { error: 'Nothing to save' });
       state.entries.push(...made); audit(who, 'entry.create', `${b.kind} ${date} ₹${money(sum(made, e => e.amount))} (${made.length} lines)`); await save();
-      return send(res, 200, { saved: made.length, duplicates: 0, total: money(sum(made, e => e.amount)) });
+      // Stock total = qty x cost: never return it to staff (cost leak).
+      const hideTotal = who.role !== 'owner' && (b.kind === 'stock_in' || b.kind === 'stock_out');
+      return send(res, 200, { saved: made.length, duplicates: 0, total: hideTotal ? undefined : money(sum(made, e => e.amount)) });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/import') {
@@ -451,9 +508,10 @@ const server = http.createServer(async (req, res) => {
       if (isClosed(e.date)) return send(res, 409, { error: `Day ${e.date} is closed and locked.` });
       audit(who, 'entry.delete', `${e.type} ${e.itemName || e.category} ${e.date} ₹${e.amount}`);
       const item = state.items.find(i => i.id === e.itemId);
-      if (item && e.type === 'sale' && e.note !== 'import') item.stock += e.qty;
-      if (item && e.type === 'stock_in') item.stock -= e.qty;
-      if (item && e.type === 'stock_out') item.stock += e.qty;
+      const q = Number(e.qty) || 0;
+      if (item && e.type === 'sale' && e.note !== 'import') item.stock = Number(item.stock) + q;
+      if (item && e.type === 'stock_in') item.stock = Number(item.stock) - q;
+      if (item && e.type === 'stock_out') item.stock = Number(item.stock) + q;
       state.entries = state.entries.filter(x => x.id !== eid); await save();
       return send(res, 200, { deleted: 1 });
     }
@@ -461,7 +519,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/setup') {
       if (!ownerOnly()) return;
       const b = await body(req);
-      if (b.mode === 'resetSample') { state = seed(); normalise(); audit(who, 'setup.resetSample', ''); await save(); return send(res, 200, { ok: true }); }
+      if (b.mode === 'resetSample') { state = seed(); normalise(); audit(who, 'setup.resetSample', ''); await save(); revokeAllSessions(); return send(res, 200, { ok: true, sessionsRevoked: true }); }
       if (b.ownerPin !== undefined && b.ownerPin !== '' && !state.business.sample && !validRealPin(b.ownerPin))
         return send(res, 400, { error: PIN_ERR });
       if (b.mode === 'real') {
@@ -494,7 +552,17 @@ const server = http.createServer(async (req, res) => {
         state.pins.staff = b.staff.filter(s2 => s2.name && s2.pin).map(s2 => ({ name: String(s2.name).slice(0, 40), pin: hashPin(s2.pin) }));
       }
       audit(who, 'setup.update', b.mode || 'settings');
-      await save(); return send(res, 200, { ok: true, closedDays: state.closedDays });
+      await save();
+      // PIN change / staff replacement / go-real kills existing sessions:
+      // owner PIN change revokes owner sessions (incl. this one — log in
+      // again with the new PIN); staff list change revokes all staff.
+      let sessionsRevoked = false;
+      if (b.mode === 'real') { revokeAllSessions(); sessionsRevoked = true; }
+      else {
+        if (b.ownerPin) { revokeSessions(s => s.role === 'owner'); sessionsRevoked = true; }
+        if (Array.isArray(b.staff)) revokeSessions(s => s.role === 'staff');
+      }
+      return send(res, 200, { ok: true, closedDays: state.closedDays, sessionsRevoked });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/restore') {
@@ -528,7 +596,8 @@ const server = http.createServer(async (req, res) => {
       state.pins.staff = Array.isArray(b.staff) ? b.staff.filter(s2 => s2.name && validRealPin(s2.pin))
         .map(s2 => ({ name: String(s2.name).slice(0, 40), pin: hashPin(s2.pin) })) : [];
       audit(who, 'setup.onboarding', state.business.name);
-      await save(); return send(res, 200, { ok: true });
+      await save(); revokeAllSessions();
+      return send(res, 200, { ok: true, sessionsRevoked: true });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/staff') {
@@ -536,17 +605,20 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       if (!b.name || (state.business.sample ? !/^\d{4,6}$/.test(String(b.pin || '')) : !validRealPin(b.pin)))
         return send(res, 400, { error: state.business.sample ? 'Staff name and PIN required' : 'Staff ' + PIN_ERR });
-      state.pins.staff = state.pins.staff.filter(s2 => s2.name !== String(b.name).slice(0, 40));
-      state.pins.staff.push({ name: String(b.name).slice(0, 40), pin: hashPin(b.pin) });
-      audit(who, 'staff.add', String(b.name).slice(0, 40));
-      await save(); return send(res, 200, { ok: true });
+      const staffName = String(b.name).slice(0, 40);
+      state.pins.staff = state.pins.staff.filter(s2 => s2.name !== staffName);
+      state.pins.staff.push({ name: staffName, pin: hashPin(b.pin) });
+      audit(who, 'staff.add', staffName);
+      await save(); revokeStaff(staffName); // PIN set/changed: old sessions die
+      return send(res, 200, { ok: true });
     }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/staff/')) {
       if (!ownerOnly()) return;
       const name = decodeURIComponent(url.pathname.slice('/api/staff/'.length));
       state.pins.staff = state.pins.staff.filter(s2 => s2.name !== name);
       audit(who, 'staff.remove', name);
-      await save(); return send(res, 200, { ok: true });
+      await save(); revokeStaff(name); // removed staff must not stay logged in
+      return send(res, 200, { ok: true });
     }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/items/')) {
       if (!ownerOnly()) return;
@@ -568,14 +640,17 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: 'Date cannot be future or a closed day' });
       audit(who, 'entry.edit', `${e.type} ${e.itemName || e.category} ${e.date} ₹${e.amount} -> qty ${b.qty ?? e.qty} ₹${b.amount ?? e.amount}`);
       const item = state.items.find(i => i.id === e.itemId);
-      const oldQty = e.qty;
+      const oldQty = Number(e.qty) || 0;
       if (b.qty !== undefined && e.type !== 'expense') e.qty = Number(b.qty) || 0;
-      if (item && e.type === 'sale' && e.note !== 'import') item.stock += oldQty - e.qty;
-      if (item && e.type === 'stock_in') item.stock += e.qty - oldQty;
-      if (item && e.type === 'stock_out') item.stock += oldQty - e.qty;
+      else e.qty = oldQty;
+      if (item && e.type === 'sale' && e.note !== 'import') item.stock = Number(item.stock) + oldQty - Number(e.qty);
+      if (item && e.type === 'stock_in') item.stock = Number(item.stock) + Number(e.qty) - oldQty;
+      if (item && e.type === 'stock_out') item.stock = Number(item.stock) + oldQty - Number(e.qty);
       if (b.amount !== undefined) e.amount = money(b.amount);
-      else if (item && e.type === 'sale') e.amount = money(item.price * e.qty);
-      if (item && e.type === 'sale') e.costAmount = money(item.cost * e.qty);
+      else if (item && e.type === 'sale') e.amount = money(item.price * Number(e.qty));
+      else if (item && (e.type === 'stock_in' || e.type === 'stock_out')) e.amount = money(item.cost * Number(e.qty));
+      if (item && e.type === 'sale') e.costAmount = money(item.cost * Number(e.qty));
+      if (item && (e.type === 'stock_in' || e.type === 'stock_out')) e.costAmount = money(item.cost * Number(e.qty));
       if (b.payment) e.payment = String(b.payment).slice(0, 20);
       if (b.category !== undefined) e.category = String(b.category).slice(0, 60);
       if (b.note !== undefined) e.note = String(b.note).slice(0, 200);
@@ -588,6 +663,11 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (err) { return send(res, 500, { error: String(err.message || err) }); }
 });
-load().then(() => server.listen(PORT, () =>
-  console.log(`Ultron Mini-SAP live on http://localhost:${PORT}  (storage: ${storageMode}${storageMode === 'json' ? ', data: ' + activeDataFile : ''})`)))
-  .catch(err => { console.error('FATAL load failed:', err); process.exit(1); });
+load().catch(err => {
+  // Storage unreachable/damaged: fail closed with maintenance page.
+  maintenance = { reason: 'storage failed to load' }; state = null;
+  console.error('LOAD FAILED — maintenance mode, no sample fallback:', err);
+}).then(() => server.listen(PORT, () =>
+  console.log(maintenance
+    ? `Ultron Mini-SAP MAINTENANCE on http://localhost:${PORT} (${maintenance.reason}; no login, data untouched)`
+    : `Ultron Mini-SAP live on http://localhost:${PORT}  (storage: ${storageMode}${storageMode === 'json' ? ', data: ' + activeDataFile : ''})`)));

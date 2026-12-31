@@ -2,7 +2,7 @@
 // Strategy: navigations network-first (fresh UI when online), cache fallback
 // offline. API calls are never cached — entries queue in localStorage and
 // sync on reconnect (see flushQueue in index.html).
-const CACHE = 'ultron-shell-v1';
+const CACHE = 'ultron-shell-v2';
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.add('/')).then(() => self.skipWaiting()));
 });
@@ -16,8 +16,10 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || url.pathname.startsWith('/api/')) return;
   e.respondWith(
     fetch(e.request).then((res) => {
-      const copy = res.clone();
-      caches.open(CACHE).then((c) => c.put(e.request, copy));
+      if (res.ok) { // never cache maintenance/error pages as the app shell
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(e.request, copy));
+      }
       return res;
     }).catch(() => caches.match(e.request).then((hit) => hit || caches.match('/')))
   );

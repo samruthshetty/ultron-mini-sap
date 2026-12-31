@@ -240,7 +240,7 @@ const entryRow=(e,right='')=>`<li style="display:flex;align-items:center;gap:12p
   <span class="dot" style="background:${entryColor(e)}"></span>
   <span style="min-width:0;flex:1"><span class="trunc" style="display:block;font-weight:600">${esc(entryTitle(e))}</span>
   <span class="xs mut" style="display:block">${prettyDate(e.date)} · ${esc(e.payment||'')}${e.channel?' · '+esc(e.channel):''}${e.outlet?' · '+esc(e.outlet):''}${e.staff?' · '+esc(e.staff):''}${e.note?' · '+esc(e.note):''}</span></span>
-  <span style="flex-shrink:0;font-weight:600;color:${entryColor(e)}">${e.type==='expense'?'−':e.type==='sale'?'+':''}${inrFull(e.amount)}</span>${right}</li>`;
+  ${e.amount==null?'':`<span style="flex-shrink:0;font-weight:600;color:${entryColor(e)}">${e.type==='expense'?'−':e.type==='sale'?'+':''}${inrFull(e.amount)}</span>`}${right}</li>`;
 function download(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);}
 async function copyText(text,okMsg){try{await navigator.clipboard.writeText(text);notify(okMsg);}catch{notify('Copy blocked by the browser — long-press to copy manually.');}}
 
@@ -1130,6 +1130,8 @@ function vClose(){
     if(newPin&&!/^\d{6}$/.test(newPin)){$('#bizError').textContent='New owner PIN must be exactly 6 digits, not 123456 or 111111.';return;}
     await api('/api/setup',{method:'POST',body:JSON.stringify({businessName:$('#bizName').value,
       businessType:$('#bizType').value,ownerName:$('#ownerName').value,ownerPin:newPin||undefined})});
+    if(newPin){token='';role='';S=null;sessionStorage.removeItem('ultronToken');
+      notice='Owner PIN changed — all owner sessions signed out. Log in with the new PIN.';await loadPublic();return;}
     notice='Business settings saved.';await refresh();};
   $('#rerunSetup').onclick=openOnboarding;
   $('#addStaff').onclick=async()=>{
@@ -1205,9 +1207,9 @@ function openOnboarding(){
       await api('/api/onboarding',{method:'POST',body:JSON.stringify({businessName:name,businessType:type,
         ownerName:$('#obOwner').value.trim()||'Owner',ownerPin:pin,items,staff})});
       closeModal();tutorial={};localStorage.setItem('ultron-tutorial','{}');
-      U.outlet=name;U.tab='home';
-      notice=`${name} is live on Ultron! Staff: tap Quick Entry for every sale. Free trial: 7 days.`;
-      await refresh();};
+      U.outlet=name;U.tab='home';token='';role='';S=null;sessionStorage.removeItem('ultronToken');
+      notice=`${name} is live on Ultron! Log in with your new owner PIN. Staff: tap Quick Entry for every sale. Free trial: 7 days.`;
+      await loadPublic();};
   };
   draw();
 }

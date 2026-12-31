@@ -8,7 +8,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ultron-test-'));
 const port = 18787;
 const srv = spawn('node', ['server.mjs'], {
   cwd: new URL('.', import.meta.url).pathname,
-  env: { ...process.env, PORT: String(port), DATA_FILE: path.join(dir, 'data.json') },
+  env: { ...process.env, PORT: String(port), DATA_FILE: path.join(dir, 'data.json'), DATABASE_URL: '' },
   stdio: 'pipe',
 });
 const base = `http://localhost:${port}`;
@@ -82,6 +82,24 @@ try {
   const staffState2 = (await call('/api/state', {}, staff.token)).j;
   check('3 staff sees only own today entries', staffState2.entries.every(e => e.staff === 'Arjun Mehta' && e.date === today)
     && staffState2.entries.length < st2.entries.length, `${staffState2.entries.length} vs ${st2.entries.length}`);
+  // 4+5 string quantity must Number() (18 + "5" = 23, never 185), and
+  // staff stock entry must not reveal cost via amount/total (5 x ₹170)
+  const bcBefore = (await call('/api/state', {}, owner.token)).j.items.find(i => i.id === bc.id).stock;
+  const stockIn = await call('/api/entries', { method: 'POST', body: JSON.stringify({ kind: 'stock_in', itemId: bc.id, qty: '5' }) }, staff.token);
+  const stS = (await call('/api/state', {}, owner.token)).j;
+  const staffAfterStock = (await call('/api/state', {}, staff.token)).j;
+  const myStockEntry = staffAfterStock.entries.find(e => e.type === 'stock_in' && e.itemId === bc.id);
+  const ownerStockEntry = stS.entries.filter(e => e.type === 'stock_in' && e.itemId === bc.id).pop();
+  check('4 string qty "5" adds 5 to stock, stored as number',
+    stockIn.status === 200 && stS.items.find(i => i.id === bc.id).stock === bcBefore + 5
+    && ownerStockEntry.qty === 5 && typeof ownerStockEntry.qty === 'number',
+    `${bcBefore} -> ${stS.items.find(i => i.id === bc.id).stock}`);
+  check('5 staff stock entry hides amount/cost + response total',
+    !!myStockEntry && myStockEntry.amount === undefined && myStockEntry.costAmount === undefined
+    && stockIn.j.total === undefined && ownerStockEntry.amount === 850,
+    JSON.stringify({ staff: myStockEntry, total: stockIn.j.total, ownerAmount: ownerStockEntry.amount }));
+  const saleStrQty = await call('/api/entries', { method: 'POST', body: JSON.stringify({ kind: 'sale', clientId: 'str-qty-1', lines: [{ itemId: gn.id, qty: '1' }], payment: 'Cash' }) }, staff.token);
+  check('4 string sale qty stored as number', saleStrQty.status === 200 && saleStrQty.j.total === 60);
   // 3 validation: negative expense / qty rejected; server date overrides client future date
   const negExp = await call('/api/entries', { method: 'POST', body: JSON.stringify({ kind: 'expense', category: 'X', amount: -500 }) }, owner.token);
   const negQty = await call('/api/entries', { method: 'POST', body: JSON.stringify({ kind: 'sale', lines: [{ itemId: bc.id, qty: -1 }] }) }, owner.token);
@@ -127,14 +145,38 @@ try {
   const realStaff = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '902104' }) })).j;
   check('2 demo PINs separate from real shop', ob.status === 200 && demoDead.status === 401
     && realOwner.role === 'owner' && realStaff.role === 'staff');
-  // 2 lockout after 5 wrong (fresh IP via x-forwarded-for)
+  const oldOwnerSess = await call('/api/state', {}, owner.token);
+  const oldStaffSess = await call('/api/state', {}, staff.token);
+  check('3 onboarding revokes pre-existing sessions', oldOwnerSess.status === 401 && oldStaffSess.status === 401);
+  // 2 lockout: spoofing the FIRST x-forwarded-for entry must not reset the
+  // counter — only the last (proxy-appended) entry is trusted.
   let lastStatus = 0;
   for (let i = 0; i < 5; i++) {
-    const r = await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.9.9.9' }, body: JSON.stringify({ pin: '000001' }) });
+    const r = await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.0.0.${i + 1}, 203.0.113.9` }, body: JSON.stringify({ pin: '000001' }) });
     lastStatus = r.status;
   }
-  const lockedLogin = await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.9.9.9' }, body: JSON.stringify({ pin: '481516' }) });
-  check('2 lock after 5 wrong PINs', lastStatus === 429 && lockedLogin.status === 429);
+  const lockedLogin = await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '9.9.9.9, 203.0.113.9' }, body: JSON.stringify({ pin: '481516' }) });
+  check('2 lock after 5 wrong PINs despite spoofed XFF', lastStatus === 429 && lockedLogin.status === 429);
+  // 3 session revocation: staff removal, staff PIN change, owner PIN change
+  const raviState = await call('/api/state', {}, realStaff.token);
+  await call('/api/staff/' + encodeURIComponent('Ravi'), { method: 'DELETE' }, realOwner.token);
+  const raviAfterRemove = await call('/api/state', {}, realStaff.token);
+  check('3 removed staff session dies', raviState.status === 200 && raviAfterRemove.status === 401);
+  await call('/api/staff', { method: 'POST', body: JSON.stringify({ name: 'Ravi', pin: '902105' }) }, realOwner.token);
+  const ravi2 = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '902105' }) })).j;
+  await call('/api/staff', { method: 'POST', body: JSON.stringify({ name: 'Ravi', pin: '902106' }) }, realOwner.token);
+  const raviAfterPinChange = await call('/api/state', {}, ravi2.token);
+  const raviOldPin = await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '902105' }) });
+  const ravi3 = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '902106' }) })).j;
+  check('3 staff PIN change revokes session + old PIN', raviAfterPinChange.status === 401
+    && raviOldPin.status === 401 && ravi3.role === 'staff');
+  const owner2 = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '481516' }) })).j;
+  await call('/api/setup', { method: 'POST', body: JSON.stringify({ ownerPin: '481517' }) }, realOwner.token);
+  const ownerAfterPinChange = await call('/api/state', {}, realOwner.token);
+  const owner2AfterPinChange = await call('/api/state', {}, owner2.token);
+  const ownerNewPin = (await call('/api/login', { method: 'POST', body: JSON.stringify({ pin: '481517' }) })).j;
+  check('3 owner PIN change revokes all owner sessions', ownerAfterPinChange.status === 401
+    && owner2AfterPinChange.status === 401 && ownerNewPin.role === 'owner');
   // 7 service worker + manifest served; entry UI has no outlet/channel fields
   const sw = await fetch(base + '/sw.js'); const swText = await sw.text();
   const mf = await fetch(base + '/manifest.webmanifest');
@@ -148,21 +190,55 @@ try {
   srv.kill();
   fs.rmSync(dir, { recursive: true, force: true });
 }
-// 1 data safety: corrupt file is preserved untouched; daily snapshot exists
-{
+// 1 fail closed: damaged data -> maintenance page, no sample, no login
+async function bootOn(port, dataFile) {
+  const srvX = spawn('node', ['server.mjs'], { cwd: new URL('.', import.meta.url).pathname,
+    env: { ...process.env, PORT: String(port), DATA_FILE: dataFile, DATABASE_URL: '' }, stdio: 'pipe' });
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`http://localhost:${port}/api/public`); break; }
+    catch { await new Promise(r => setTimeout(r, 100)); }
+  }
+  return srvX;
+}
+for (const [label, content] of [['corrupt JSON', '{corrupt!!!'], ['invalid shape', '{"business":{}}']]) {
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ultron-corrupt-'));
   const dataFile = path.join(dir2, 'data.json');
-  fs.writeFileSync(dataFile, '{corrupt!!!');
-  const srv2 = spawn('node', ['server.mjs'], { cwd: new URL('.', import.meta.url).pathname,
-    env: { ...process.env, PORT: '18788', DATA_FILE: dataFile }, stdio: 'pipe' });
+  fs.writeFileSync(dataFile, content);
+  const srv2 = await bootOn(18788, dataFile);
   try {
-    let pub2 = null;
-    for (let i = 0; i < 50; i++) { try { pub2 = await (await fetch('http://localhost:18788/api/public')).json(); break; } catch { await new Promise(r => setTimeout(r, 100)); } }
-    check('1 corrupt file preserved, app flags it', fs.readFileSync(dataFile, 'utf8') === '{corrupt!!!'
-      && pub2 && pub2.corruptPreserved === true && fs.existsSync(dataFile + '.recovered.json'));
-    const backups = fs.existsSync(path.join(dir2, 'backups')) ? fs.readdirSync(path.join(dir2, 'backups')) : [];
-    check('1 daily snapshot written', backups.length >= 1, backups.join(','));
-  } finally { srv2.kill(); fs.rmSync(dir2, { recursive: true, force: true }); }
+    const home2 = await fetch('http://localhost:18788/');
+    const home2Text = await home2.text();
+    const pub2 = await fetch('http://localhost:18788/api/public');
+    const pub2j = await pub2.json().catch(() => ({}));
+    const login1234 = await fetch('http://localhost:18788/api/login', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '1234' }) });
+    check(`1 damaged data (${label}) fails closed: maintenance, no sample login`,
+      home2.status === 503 && home2Text.includes('maintenance') && !home2Text.includes('Sample proof')
+      && pub2.status === 503 && pub2j.maintenance === true && !pub2j.proof && !pub2j.business
+      && login1234.status === 503,
+      `home ${home2.status} public ${pub2.status} login1234 ${login1234.status}`);
+    check(`1 damaged data (${label}) preserved untouched, no recovered/sample file`,
+      fs.readFileSync(dataFile, 'utf8') === content && !fs.existsSync(dataFile + '.recovered.json'));
+  } finally { srv2.kill(); await new Promise(r => setTimeout(r, 200)); fs.rmSync(dir2, { recursive: true, force: true }); }
+}
+// 2 overall limit: rotating IPs still lock after 20 wrong PINs
+{
+  const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'ultron-global-'));
+  const srv3 = await bootOn(18789, path.join(dir3, 'data.json'));
+  try {
+    let last = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = await fetch('http://localhost:18789/api/login', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${i + 1}` },
+        body: JSON.stringify({ pin: '000001' }) });
+      last = r.status;
+    }
+    const correctAfter = await fetch('http://localhost:18789/api/login', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.250' },
+      body: JSON.stringify({ pin: '1234' }) });
+    check('2 overall limit locks all logins after 20 wrong (rotating IPs)',
+      last === 429 && correctAfter.status === 429, `20th ${last} correct-after ${correctAfter.status}`);
+  } finally { srv3.kill(); fs.rmSync(dir3, { recursive: true, force: true }); }
 }
 console.log(fails ? `\n${fails} FAILURES` : '\nALL TESTS PASSED');
 process.exit(fails ? 1 : 0);

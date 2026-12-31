@@ -69,18 +69,26 @@ outlet/channel selectors, Excel/CSV/paste import and backup/restore.
 1. **Data safety** — Set `DATABASE_URL` (hosted Postgres, e.g. Render/Neon/Supabase)
    and state lives in table `ultron_state` (one JSONB row, upserted on every save).
    Without it, JSON file fallback: atomic tmp+fsync+rename, previous file kept as
-   `.bak`, one snapshot/day in `backups/` (last 14 kept). A data file that fails to
-   load is **never overwritten** — it is preserved untouched, the app runs on
-   `<file>.recovered.json` and `/api/public` flags `corruptPreserved`. Owner should
-   still download a backup daily (Day-Close → One-tap backup) and keep it off-device.
-   ⚠️ Current Render free deploy has **no Postgres attached and ephemeral `/tmp`
-   JSON** — attach Postgres + set `DATABASE_URL` before any real shop's data.
+   `.bak`, one snapshot/day in `backups/` (last 14 kept). **Fail closed:** data
+   that exists but fails to load/validate (JSON file or Postgres row) is never
+   overwritten and never replaced with sample data — the server shows a
+   maintenance page (503), no login is possible, until restored + restarted.
+   Owner should still download a backup daily (Day-Close → One-tap backup).
+   Render free Postgres is attached via `DATABASE_URL` (expires 30 Jan 2027 —
+   upgrade/renew before then or data is lost).
 2. **Login** — Real shops: exactly 6-digit PINs (weak sequences/repeats rejected),
    forced at onboarding/go-real; sample PINs (1234/1111/2222) die when a real
-   business is set up. 5 wrong PINs from one IP locks login 15 minutes.
+   business is set up. 5 wrong PINs from one IP locks that IP 15 minutes —
+   IP = last `X-Forwarded-For` entry (the one the host proxy appends; earlier
+   entries are spoofable) — plus an overall limit: 20 wrong PINs from anywhere
+   in 15 minutes locks all logins 15 minutes. Removing staff, changing any PIN,
+   onboarding or resetting revokes the affected live sessions immediately.
    PINs stored scrypt+salt. Legacy short PIN on a real shop flags `mustChangePin`.
 3. **Staff access** — Staff state = item list (no cost) + only their own entries
-   for today. Negative/zero amounts and quantities rejected server-side.
+   for today; stock in/out entries carry no amount/cost for staff (amount would
+   reveal unit cost), and the stock-save response omits its total for staff.
+   Quantities are `Number()`-coerced before any stock arithmetic (a string
+   `"5"` adds 5, never concatenates). Negative/zero amounts/quantities rejected.
    Server (Asia/Kolkata) sets entry date; offline-queued bills keep their
    original date within 3 days.
 4. **Trust** — Audit log (who/when: entry create/edit/delete/import, item and
